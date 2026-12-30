@@ -221,6 +221,52 @@ def focus_point() -> tuple[int, int] | None:
 
 # ---------------------------------------------------------------- clicking
 
+BM_CLICK = 0x00F5
+UIA_E_TIMEOUT = -2146233083
+
+
+def _press_native_button(ctrl) -> bool:
+    """Press an ordinary Windows button without waiting for what it does.
+
+    Invoke() returns only when the button's handler does. If the handler asks
+    "Are you sure?", that is after someone answers, and until then the program
+    answers no other question either, so the dialog could not even be read.
+    A posted click is handled like a real one, and needs no mouse or focus.
+    """
+    try:
+        if ctrl.ControlTypeName != "ButtonControl":
+            return False
+        hwnd = ctrl.NativeWindowHandle
+        if not hwnd or "BUTTON" not in (ctrl.ClassName or "").upper():
+            return False
+        if not user32.IsWindowEnabled(hwnd):
+            return False
+        return bool(user32.PostMessageW(ctypes.wintypes.HWND(hwnd), BM_CLICK, 0, 0))
+    except Exception:
+        return False
+
+
+def _opens_or_selects(ctrl) -> bool:
+    """A file in Explorer can be invoked and selected. Its Invoke() is a double
+    click: asked to click rapor.docx before renaming it, we started Word. What
+    one click means there is the program's choice, so it gets a real one.
+    """
+    try:
+        if ctrl.ControlTypeName not in ("ListItemControl", "DataItemControl",
+                                        "TreeItemControl"):
+            return False
+        if ctrl.GetInvokePattern() is None or ctrl.GetSelectionItemPattern() is None:
+            return False
+        if ctrl.IsOffscreen:            # the mouse can only reach what shows
+            p = ctrl.GetScrollItemPattern()
+            if p is not None:
+                p.ScrollIntoView(waitTime=0)
+                time.sleep(0.1)
+        return True
+    except Exception:
+        return False
+
+
 def _try_invoke(el: Element) -> tuple[bool, str]:
     """Pattern-based activation. No coordinates, no cursor, works occluded.
 
@@ -233,6 +279,16 @@ def _try_invoke(el: Element) -> tuple[bool, str]:
     ctrl = el.control
     if ctrl is None:
         return False, "no uia control"
+    if _press_native_button(ctrl):
+        # Until the program has dealt with it, but no longer: a dialog it opens
+        # answers this question too.
+        time.sleep(0.05)
+        user32.SendMessageTimeoutW(ctypes.wintypes.HWND(ctrl.NativeWindowHandle),
+                                   0, 0, 0, 2, 1000, None)
+        return True, "press"
+
+    if _opens_or_selects(ctrl):
+        return False, "only a real click tells opening from selecting"
 
     for pattern, label in (("GetInvokePattern", "invoke"),
                            ("GetTogglePattern", "toggle"),
@@ -242,16 +298,22 @@ def _try_invoke(el: Element) -> tuple[bool, str]:
             p = getattr(ctrl, pattern)()
             if p is None:
                 continue
+            # waitTime=0: the library otherwise sleeps half a second after each.
             if label == "invoke":
-                p.Invoke()
+                p.Invoke(waitTime=0)
             elif label == "toggle":
-                p.Toggle()
+                p.Toggle(waitTime=0)
             elif label == "select":
-                p.Select()
+                p.Select(waitTime=0)
             else:
-                p.Expand()
+                p.Expand(waitTime=0)
             return True, label
-        except Exception:
+        except Exception as e:
+            if e.args and e.args[0] == UIA_E_TIMEOUT:
+                # It was pressed; the program is still busy with it, usually
+                # showing a dialog. Trying the next way would press it twice.
+                return True, f"{label}, and the program is still busy with it: "\
+                             "look with a screenshot, a dialog may be open"
             continue
 
     # Legacy last, and only when it declares something to do.
@@ -264,7 +326,7 @@ def _try_invoke(el: Element) -> tuple[bool, str]:
             except Exception:
                 action = ""
             if action:
-                p.DoDefaultAction()
+                p.DoDefaultAction(waitTime=0)
                 return True, "legacy"
             return False, "legacy pattern has no default action"
     except Exception:
@@ -350,7 +412,9 @@ def pointer_path(strokes: list[list[tuple[int, int]]], action: str = "drag",
                               _mouse(nx, ny, base | up)]):
                     return fail("SendInput refused a click", None)
                 events += 3
-                time.sleep(0.02)
+                # Twice on one spot is a double click; elsewhere it is the next
+                # click, and the program first has to deal with this one.
+                time.sleep(0.02 if stroke.count((x, y)) > 1 or len(stroke) == 1 else 0.15)
             continue
         pts = _interpolate([tuple(p) for p in stroke], step_px)
         if events + len(pts) > MAX_PATH_EVENTS:
@@ -406,7 +470,7 @@ def click_injected(x: int, y: int, button: str = "left") -> bool:
 
 
 def click(el: Element, button: str = "left", prefer: str = "invoke",
-          autofocus: bool = True) -> ActResult:
+          autofocus: bool = True, before_input=None) -> ActResult:
     """Click an element. Invoke where possible, inject only when it is not.
 
     prefer="inject" forces the coordinate path — needed when a control exposes
@@ -416,6 +480,9 @@ def click(el: Element, button: str = "left", prefer: str = "invoke",
     we cannot bring it forward, this FAILS rather than clicking — a coordinate
     click into a covered window lands on whatever is on top instead, which is
     silently the wrong application.
+
+    `before_input` is called right before real mouse input, and not at all when
+    a pattern did the work: the moment to note what the window looks like.
     """
     c0 = _cursor()
     t0 = time.time()
@@ -442,6 +509,8 @@ def click(el: Element, button: str = "left", prefer: str = "invoke",
         # input; clicking immediately is intermittently swallowed.
         time.sleep(0.25)
 
+    if before_input is not None:
+        before_input()
     x, y = el.click_point()
     ok = click_injected(x, y, button)
     return ActResult(ok, "sendinput", (time.time() - t0) * 1000,
@@ -635,7 +704,7 @@ def type_text(text: str, el: Element | None = None) -> ActResult:
             try:
                 vp = el.control.GetValuePattern()
                 if vp is not None:
-                    vp.SetValue(text)
+                    vp.SetValue(text, waitTime=0)
                     return ActResult(True, "uia:setvalue", (time.time() - t0) * 1000)
             except Exception:
                 pass
