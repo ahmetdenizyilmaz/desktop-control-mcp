@@ -133,6 +133,10 @@ def list_windows(include_cloaked: bool = False,
         x1, y1, x2, y2 = window_rect(hwnd)
         if (x2 - x1) < min_size[0] or (y2 - y1) < min_size[1]:
             return True
+        # Layered and click-through: an overlay, ours included. Not a window
+        # anyone can work in.
+        if user32.GetWindowLongW(hwnd, -20) & 0x80020 == 0x80020:
+            return True
         out.append({"hwnd": hwnd, "title": title, "rect": (x1, y1, x2, y2)})
         return True
 
@@ -214,6 +218,41 @@ _root_cache: dict[int, tuple[Any, float]] = {}
 #: up quickly, long enough that a burst of lookups pays for it once.
 ROOT_TTL_S = 2.0
 
+#: How long one question to another program may take. A program that is busy, or
+#: that answers a button press only after its dialog is closed, never replies.
+UIA_ANSWER_MS = 5000
+
+
+def _limit_uia_waits() -> None:
+    """Use the UI Automation client that can give up (Windows 8 and later).
+
+    The uiautomation package creates the original client, which waits for ever:
+    pressing "Delete" in a program that asks "Are you sure?" held the whole
+    engine until a person answered the question.
+    """
+    import comtypes.client
+    from uiautomation import uiautomation as ua
+    cls = ua._AutomationClient
+    if getattr(cls, "_limited", False):
+        return
+    plain = cls.__init__
+
+    def init(self):
+        plain(self)
+        try:
+            c = comtypes.client.CreateObject(
+                "{e22ad333-b25f-460c-83d0-0581107395c9}",
+                interface=self.UIAutomationCore.IUIAutomation2)
+            c.TransactionTimeout = UIA_ANSWER_MS
+            self.IUIAutomation, self.ViewWalker = c, c.RawViewWalker
+        except Exception:
+            pass                        # older Windows: the client as it was
+
+    cls.__init__, cls._limited = init, True
+
+
+_limit_uia_waits()
+
 
 class WindowGone(Exception):
     """The window stopped existing while we were looking at it."""
@@ -247,6 +286,7 @@ def uia_root(hwnd: int | None = None):
             f"({type(e).__name__})") from e
     if ctrl is None:
         raise WindowGone(f"window {hwnd} no longer exists")
+    ctrl.whole_window = hwnd
     _root_cache[hwnd] = (ctrl, time.time())
     return ctrl
 
@@ -264,7 +304,115 @@ def invalidate_cache(hwnd: int | None = None) -> None:
         _label_cache.pop(hwnd, None)
 
 
+# ---------------------------------------------------------------------------
+# Reading a tree quickly
+# ---------------------------------------------------------------------------
+
+_P_RECT, _P_TYPE, _P_NAME, _P_ID, _P_PASSWORD = 30001, 30003, 30005, 30011, 30019
+_P_VALUE, _P_SELECTED, _P_TOGGLE = 30045, 30079, 30086
+_P_SCROLLS, _P_IN_VIEW, _P_OFFSCREEN = 30058, 30056, 30022
+_fast: dict[int, tuple] = {}            # thread id -> (client, request, condition)
+
+
+def _reader():
+    """What to ask for along with a node's children. COM objects stay with the
+    thread that made them."""
+    import threading
+    me = threading.get_ident()
+    if me not in _fast:
+        client = auto.uiautomation._AutomationClient.instance().IUIAutomation
+        ask = client.CreateCacheRequest()
+        for p in (_P_RECT, _P_TYPE, _P_NAME, _P_ID, _P_PASSWORD, _P_VALUE,
+                  _P_SELECTED, _P_TOGGLE, _P_SCROLLS, _P_IN_VIEW,
+                  _P_OFFSCREEN):
+            ask.AddProperty(p)
+        ask.TreeFilter = client.RawViewCondition
+        _fast[me] = (client, ask, client.CreateTrueCondition())
+    return _fast[me]
+
+
+#: Longest wait for a whole window in one answer, and the windows that were not
+#: that quick: those are read row by row, which can stop at any moment.
+WHOLE_MS = 2000
+_not_whole: dict[int, float] = {}
+
+
+def _whole_tree(ctrl):
+    """The window's tree in one answer (0.03-0.14 s, against 0.6-1 s row by
+    row), or None to read it row by row."""
+    hwnd = getattr(ctrl, "whole_window", 0)
+    if not hwnd or time.time() < _not_whole.get(hwnd, 0):
+        return None
+    t0, tree = time.time(), None
+    try:
+        client, ask, _ = _reader()
+        deep = ask.Clone()
+        deep.TreeScope = 7                      # itself and everything below
+        client.TransactionTimeout = WHOLE_MS
+        try:
+            tree = ctrl.Element.BuildUpdatedCache(deep)
+        finally:
+            client.TransactionTimeout = UIA_ANSWER_MS
+    except Exception:
+        pass
+    if tree is None or time.time() - t0 > WHOLE_MS / 2000:
+        _not_whole[hwnd] = time.time() + 60
+    return tree
+
+
+def _children(node) -> list:
+    """A node's children, each carrying what it said about itself.
+
+    Every property used to be a question of its own to the other program, some
+    eight per control and one more to reach the next. Now a whole row of
+    children answers at once. `snapshot` holds the answers; everything else
+    about the control is asked live, as before.
+    """
+    element = getattr(node, "Element", None)
+    if element is None:
+        return node.GetChildren()
+    try:
+        whole = getattr(node, "whole", False)
+        if whole:
+            found = element.GetCachedChildren()
+        else:
+            _, ask, every = _reader()
+            found = element.FindAllBuildCache(2, every, ask)
+        makers = auto.uiautomation.ControlConstructors
+        out = []
+        for i in range(found.Length if found else 0):
+            e = found.GetElement(i)
+            kind = e.CachedControlType
+            if kind not in makers:
+                continue
+            c = makers[kind](element=e)
+            c.whole, c.up = whole, node
+            r = e.CachedBoundingRectangle
+            c.snapshot = {
+                "Name": e.CachedName or "", "AutomationId": e.CachedAutomationId or "",
+                "ControlTypeName": auto.uiautomation.ControlTypeNames[kind],
+                "rect": (r.left, r.top, r.right, r.bottom),
+                "IsPassword": bool(e.CachedIsPassword),
+                "value": e.GetCachedPropertyValueEx(_P_VALUE, True),
+                "selected": e.GetCachedPropertyValueEx(_P_SELECTED, True),
+                "toggle": e.GetCachedPropertyValueEx(_P_TOGGLE, True),
+                "scrolls": e.GetCachedPropertyValueEx(_P_SCROLLS, True) is True,
+                "in_view": e.GetCachedPropertyValueEx(_P_IN_VIEW, True),
+                "offscreen": bool(e.CachedIsOffscreen)}
+            out.append(c)
+        return out
+    except Exception:
+        return node.GetChildren()
+
+
+def said(ctrl, key: str):
+    """What a control said about itself when the tree was read, else now."""
+    snap = getattr(ctrl, "snapshot", None)
+    return snap[key] if snap is not None else getattr(ctrl, key)
+
+
 def _rect_of(ctrl) -> tuple[int, int, int, int] | None:
+    """Where a control is now."""
     try:
         r = ctrl.BoundingRectangle
         if r and r.width() > 0 and r.height() > 0:
@@ -319,13 +467,17 @@ def walk(ctrl, max_depth: int = WALK_DEPTH, max_nodes: int = 2500,
     t0 = time.time()
     seen = 0
     reason = ""
+    tree = _whole_tree(ctrl)
+    if tree is not None:
+        ctrl = auto.PaneControl(element=tree)
+        ctrl.whole = True
     queue = deque([(ctrl, 0)])
     while queue and not reason:
         node, depth = queue.popleft()
         if depth >= max_depth:
             continue
         try:
-            children = node.GetChildren()
+            children = _children(node)
         except Exception:
             continue
         for ch in children:
@@ -436,22 +588,36 @@ def name_is_long_prefix(actual: str, wanted: str) -> bool:
 
 def _is_long_prefix(ch, wanted: str) -> bool:
     try:
-        return name_is_long_prefix(ch.Name or "", wanted)
+        return name_is_long_prefix(said(ch, "Name") or "", wanted)
     except Exception:
         return False
 
 
 def _match(ch, want_id, want_name, want_type) -> bool:
     try:
-        if want_id and (ch.AutomationId or "") != want_id:
+        if want_id and (said(ch, "AutomationId") or "") != want_id:
             return False
-        if want_name and norm_name(ch.Name) != norm_name(want_name):
+        if want_name and norm_name(said(ch, "Name")) != norm_name(want_name):
             return False
-        if want_type and (ch.ControlTypeName or "") != want_type:
+        if want_type and (said(ch, "ControlTypeName") or "") != want_type:
             return False
     except Exception:
         return False
     return True
+
+
+#: What a label can belong to.
+FIELD_TYPES = {"EditControl", "ComboBoxControl", "SpinnerControl", "SliderControl",
+               "CheckBoxControl", "RadioButtonControl", "ListControl", "DocumentControl"}
+
+
+def _is_field(el: Element) -> bool:
+    if el.control_type in FIELD_TYPES:
+        return True
+    try:                                # Windows calls a date box a plain pane
+        return "DATETIMEPICK" in (el.control.ClassName or "").upper()
+    except Exception:
+        return False
 
 
 def _resolve_uia(ltype: LocatorType, value: dict,
@@ -484,15 +650,30 @@ def _resolve_uia(ltype: LocatorType, value: dict,
     # An exact name wins. A long name that only matches as a prefix is kept
     # as a fallback for names find_controls had to truncate for display.
     prefix_hits = []
+    label, after = None, 0
     for ch in walk(root):
+        if label is not None:
+            after += 1
+            if after > 150:             # a label's field is close to it
+                return label
         if _match(ch, want_id, want_name, want_type):
             el = _to_element(ch, f"uia:{ltype.value}", scope_hwnd or 0)
+            if el and not want_type and not want_id:
+                # A form names the label and its field alike. Asking for
+                # "Name" means the field; clicking the label does nothing.
+                if label is None and el.control_type == "TextControl":
+                    label = el
+                    continue
+                if label is not None and not _is_field(el):
+                    continue
             if el:
                 return el
         elif (want_name and len(prefix_hits) < 2
               and _match(ch, want_id, None, want_type)
               and _is_long_prefix(ch, want_name)):
             prefix_hits.append(ch)
+    if label is not None:
+        return label
     # Only when it is the single candidate. Two controls sharing a long prefix
     # is the normal case on a shop page — colour and size variants of one
     # product — and picking whichever the walk reached first would click the
@@ -610,16 +791,6 @@ def _ocr_window(hwnd: int, scale: float = 1.0
     # error — the same silent-wrong-answer that cost three benchmark runs.
     display.assert_usable()
 
-    import sys as _sys
-    from pathlib import Path as _Path
-    _root = str(_Path(__file__).resolve().parents[2])
-    if _root not in _sys.path:
-        _sys.path.append(_root)   # append: repo root must not shadow agent/
-    import ui_parser
-
-    if ui_parser._models.get("easyocr") is None:
-        ui_parser.load_models()
-
     x1, y1, x2, y2 = window_rect(hwnd)
     x1, y1 = max(x1, 0), max(y1, 0)
     with mss.mss() as sct:
@@ -631,6 +802,26 @@ def _ocr_window(hwnd: int, scale: float = 1.0
         raise display.DisplayAsleep(
             f"window {hwnd} captured blank — it may be occluded, minimised, "
             "or the display is off")
+
+    # Windows' own reader: under a second and no model to load, against 30 s
+    # for EasyOCR on a full window. EasyOCR stays for a PC without it, for a
+    # window it reads nothing in, and for a deliberate upscale.
+    if scale == 1.0:
+        from . import grounding
+        lines = grounding._ocr_lines(img, (0, 0, img.width, img.height))
+        if lines:
+            return [((int(l) + x1, int(t) + y1, int(r) + x1, int(b) + y1),
+                     text.strip(), 0.9) for (l, t, r, b), text in lines]
+
+    import sys as _sys
+    from pathlib import Path as _Path
+    _root = str(_Path(__file__).resolve().parents[2])
+    if _root not in _sys.path:
+        _sys.path.append(_root)   # append: repo root must not shadow agent/
+    import ui_parser
+
+    if ui_parser._models.get("easyocr") is None:
+        ui_parser.load_models()
 
     if scale != 1.0:
         img = img.resize((int(img.width * scale), int(img.height * scale)),

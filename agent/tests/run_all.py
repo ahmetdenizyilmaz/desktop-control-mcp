@@ -43,6 +43,10 @@ SUITES = [
     ("test_codex_backend", "Codex routing, login status and cancellation", False),
     ("test_engine", "script engine — Jev first, Claude second, you third", False),
     ("test_grounding", "vision grounding fallback — mapping, gates, degradation", False),
+    ("test_edge_cases", "edge cases met in real use", False),
+    ("test_fast", "quick replies and jumps stay correct", False),
+    ("test_setter", "setting controls directly, in a real window", True),
+    ("test_pages", "long lists read whole, in real windows", True),
     ("test_endtoend", "drive a real application", True),
 ]
 

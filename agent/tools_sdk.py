@@ -12,12 +12,17 @@ first, so the user can always take the desktop back.
 from __future__ import annotations
 
 import json
+import os
 import queue
+import re
 import threading
 import time
 from typing import Any
 
-from claude_agent_sdk import create_sdk_mcp_server, tool
+if os.environ.get("AGI_AGENT_OWNER", "").strip():       # a host program: see light_mcp
+    from light_mcp import create_sdk_mcp_server, tool
+else:
+    from claude_agent_sdk import create_sdk_mcp_server, tool
 
 from core import act, actuator, display, locator, paths
 from core import journal as jrnl        # module name would shadow journal() below
@@ -250,19 +255,177 @@ async def list_windows(args: dict[str, Any]) -> dict:
     return _ok("\n".join(lines))
 
 
+_HOLDS = ("EditControl", "ComboBoxControl", "DataItemControl", "SpinnerControl",
+          "SliderControl")
+#: Parts of scroll bars and title bars: in every window, and never the target.
+_FURNITURE = {"ScrollBarControl", "ThumbControl", "TitleBarControl"}
+_FURNITURE_NAMES = {"Line up", "Line down", "Page up", "Page down", "Page left", "Page right",
+                    "Column left", "Column right", "System", "Minimize", "Maximize", "Restore"}
+
+
+def _held(value: str) -> str:
+    """What a field holds, cut short. A mark nobody sees tells two long texts
+    apart that begin alike: an edit further down is a change too."""
+    v = " ".join(value.split())
+    if len(v) <= 60:
+        return f"= {v!r}"
+    import zlib
+    return f"= {v[:60] + '…'!r} ({len(value)} characters)\0{zlib.crc32(value.encode('utf-8', 'replace')):08x}"
+
+
+def _unmarked(text: str) -> str:
+    return re.sub("\0[0-9a-f]{8}", "", text)
+
+
+def _control_state(c, ctype: str) -> str:
+    """What a field holds or whether a box is ticked, as the list shows it.
+
+    Without it the only way to check a form was a screenshot: another model
+    turn to read what UI Automation already knew. Never a password.
+    """
+    snap = getattr(c, "snapshot", None)
+    if snap is not None:                    # read along with the tree
+        if ctype == "CheckBoxControl":
+            return {0: "(off)", 1: "(on)", 2: "(mixed)"}.get(snap["toggle"], "")
+        if ctype == "RadioButtonControl" and isinstance(snap["selected"], bool):
+            return "(on)" if snap["selected"] else "(off)"
+        if ctype in _HOLDS and not snap["IsPassword"] and isinstance(snap["value"], str):
+            return _held(snap["value"])
+        return ""
+    try:
+        if ctype == "CheckBoxControl":
+            return {0: "(off)", 1: "(on)"}.get(c.GetTogglePattern().ToggleState, "(mixed)")
+        if ctype == "RadioButtonControl":
+            return "(on)" if c.GetSelectionItemPattern().IsSelected else "(off)"
+        if ctype in _HOLDS and not c.IsPassword:
+            return _held(c.GetValuePattern().Value or "")
+    except Exception:
+        pass                    # a control without the pattern has no state
+    return ""
+
+
+_LISTS = {"ListControl", "TableControl", "DataGridControl", "TreeControl"}
+
+
+def _every_row(h: int, needles: list[str], most: int = 400) -> str:
+    from core import pages
+    title = locator.window_title(h)
+    rows, whole, turned = pages.read_all(h, lambda: bool(_blocked()))
+    if not rows:
+        # No list, but maybe a long text: its lines, then.
+        rows = [("", line) for c in locator.walk(locator.uia_root(h), max_depth=40, max_nodes=2500, budget_s=2.0)
+                for snap in [getattr(c, "snapshot", None)]
+                if snap and snap["ControlTypeName"] in ("EditControl", "DocumentControl") and not snap["IsPassword"]
+                and isinstance(snap["value"], str) and len(snap["value"]) > 60
+                for line in snap["value"].replace("\r\n", "\n").replace("\r", "\n").split("\n") if line.strip()]
+        whole, turned = True, 1
+    if not rows:
+        return (f"{title} — no rows of text could be read here. That does not mean "
+                f"there are none: look with a screenshot.")
+    found = [(i, t) for i, (_, t) in enumerate(rows, 1)
+             if not needles or any(n in t.lower() for n in needles)]
+    head = f"{title} — {len(rows)} rows, read by scrolling through {turned} page(s)"
+    if needles:
+        head += f"; {len(found)} contain {' or '.join(map(repr, needles))}"
+    out = [head + "."]
+    if not whole:
+        out.append("! NOT SURELY COMPLETE: rows may be missing or doubled. Do not count or add "
+                   "up from this; narrow it down in the program itself, or check with screenshots.")
+    if len(found) > most:
+        out.append(f"! Only the first {most} are written here.")
+    out += [f"  {i}. {t[:300]}" for i, t in found[:most]]
+    _observed("\n".join([title, *(t for _, t in found)]))
+    return "\n".join(out)
+
+
+_CELL = re.compile(r"^(.+) Row (\d+)$")
+_ROW = re.compile(r"^(Row \d+|Top Row)$")
+#: window title as asked for -> (its handle, the handle of the window owning it)
+_worked_in: dict[str, tuple[int, int]] = {}
+
+
+#: Driven by a program that sends the window along with every action's reply.
+#: There each repeated word is paid for on every later turn.
+_BRIEF = bool(os.environ.get("AGI_AGENT_OWNER"))
+#: window handle -> its lines as the agent was last given them
+_told: dict[int, list[str]] = {}
+
+
+def _changes(h: int, rows: list[str]) -> list[str] | None:
+    """What is different from the list the agent already has of this window.
+    None when it has none, or so much changed that the list itself is shorter."""
+    from collections import Counter
+    old = _told.get(h)
+    if old is None:
+        return None
+    new, was = Counter(rows), Counter(old)
+    came = [x for x in rows if new[x] > was[x]]
+    same = lambda x: x.split("  = ")[0].split("  (")[0].split("  · ")[0].strip()
+    now = {same(x) for x in came}
+    went = [same(x) for x in old if was[x] > new[x] and same(x) not in now]
+    # The ones that stayed but changed places: a card dragged elsewhere. Only
+    # "[1/4]" turning into "[1/2]" is not a move.
+    stayed, before = [[x for x in side if was[x] == new[x]] for side in (rows, old)]
+    shifted = []
+    if stayed != before and len(stayed) <= 400:
+        from difflib import SequenceMatcher
+        for op, _, _, a, b in SequenceMatcher(None, before, stayed, autojunk=False).get_opcodes():
+            if op != "equal":
+                shifted += [f"  moved: {same(stayed[i])}, now " + (
+                    f"after {same(stayed[i - 1])}" if i else "first") for i in range(a, b)]
+    if len(came) + len(went) + len(shifted) > max(4, len(rows) // 2):
+        return None
+    return came + shifted + [f"  gone: {x}" for x in went]
+
+
+def _follow(window: str, h: int | None) -> tuple[int | None, str]:
+    """After an action, the window to look at: a dialog the action opened, or
+    the window behind a dialog it closed. Only within the same program: another
+    program's window coming up is never where the work went on."""
+    u = locator.user32
+    if not h:
+        _, owner = _worked_in.get(window, (0, 0))
+        if owner and u.IsWindow(owner) and u.IsWindowVisible(owner):
+            return owner, f"{window!r} has closed. The window behind it:"
+        return None, ""
+    _worked_in[window] = (h, u.GetWindow(h, 4) or 0)
+    fg = locator.foreground_window()
+    if (fg and fg != h and locator.window_title(fg)
+            and locator.window_pid(fg) == locator.window_pid(h)
+            and (u.GetWindow(fg, 4) == h or not u.IsWindowEnabled(h))):
+        title = locator.window_title(fg)
+        _worked_in[title] = (fg, h)
+        return fg, f"A window opened in front of it: {title!r}. Use that name now. It shows:"
+    return h, ""
+
+
 @tool("find_controls",
       "List clickable controls in a window BY NAME, including web page content in "
       "Chrome/Edge. Use before clicking. Fast (~0.1-0.5s). filter= keeps only names "
-      "containing that text — use it on busy pages.",
-      {"window": str, "only_named": bool, "filter": str})
+      "and table values containing that text ('a|b' for either) — use it on busy pages.",
+      {"type": "object", "properties": {
+          "window": {"type": "string"}, "only_named": {"type": "boolean"},
+          "filter": {"type": "string"},
+          "all": {"type": "boolean", "description":
+                  "Read every row of the window's list, table or page by "
+                  "scrolling through it. Use it before counting, adding up or "
+                  "concluding that something is not there."}},
+       "required": ["window"]})
 async def find_controls(args: dict[str, Any]) -> dict:
     window = args.get("window") or ""
     only_named = args.get("only_named", True)
     needle = (args.get("filter") or "").strip().lower()
+    needles = [n.strip() for n in needle.split("|") if n.strip()]
     h = locator.find_window(title_contains=window) if window else locator.foreground_window()
+    moved = ""
+    if args.get("follow") and window:
+        h, moved = _follow(window, h)
     if not h:
         return _ok(f"No window matching {window!r}. Call list_windows() first.")
     locator.invalidate_cache(h)
+    if args.get("all"):
+        b = _blocked()
+        return _ok(b or _every_row(h, needles))
     rows, unnamed = [], 0
     try:
         root = locator.uia_root(h)
@@ -274,51 +437,152 @@ async def find_controls(args: dict[str, Any]) -> dict:
     CAP = 100
     truncated = False
     scan = {"nodes": 0, "truncated": False, "reason": ""}
-    hits: list[tuple[str, str, str]] = []
+    hits: list[tuple[str, str, str, str]] = []
+    table: dict[str, list[str]] = {}
+    lists: list[str] = []
+    part: tuple | None = None               # the list that shows only some rows
+    cells_of: dict[int, tuple[str, list[str]]] = {}
+    keep: list = []
+    state_until = time.time() + 1.5         # reading states must stay cheap
     for c in locator.walk(root, max_depth=40, max_nodes=2500,
                           budget_s=4.0, stats=scan):
-        if locator._rect_of(c) is None:
+        snap = getattr(c, "snapshot", None)
+        if snap is not None:
+            x1, y1, x2, y2 = snap["rect"]
+            if x2 <= x1 or y2 <= y1:
+                continue
+        elif locator._rect_of(c) is None:
             continue
         try:
-            name = (c.Name or "").strip()
-            ctype = c.ControlTypeName or ""
-            aid = (c.AutomationId or "").strip()
+            name = (locator.said(c, "Name") or "").strip()
+            ctype = locator.said(c, "ControlTypeName") or ""
+            aid = (locator.said(c, "AutomationId") or "").strip()
         except Exception:
             continue
+        if snap is not None:
+            if ctype in _LISTS and not part:
+                lists.append(name)
+            if snap["scrolls"] and ctype != "DocumentControl":
+                part = (name, snap["in_view"])
+            elif ctype == "ScrollBarControl" and lists and not part \
+                    and snap["rect"][3] - snap["rect"][1] > snap["rect"][2] - snap["rect"][0]:
+                part = (lists[-1], None)
+            # A row's cells belong with the row: apart from it nobody can tell
+            # which amount is whose.
+            up = getattr(c, "up", None)
+            if ctype == "TextControl" and id(up) in cells_of:
+                if name and name != cells_of[id(up)][0]:
+                    cells_of[id(up)][1].append(name)
+                continue
+        if not _full():
+            if ctype in _FURNITURE or (name in _FURNITURE_NAMES and ctype in (
+                    "ButtonControl", "MenuBarControl", "MenuItemControl")):
+                continue
+            if aid.isdigit():               # a window handle: new every time
+                aid = ""
         if not name:
             unnamed += 1
             if only_named:
                 continue
-        if needle and needle not in name.lower():
+        # A table's cells: one line per row, with what each cell holds. Named
+        # "<column> Row <n>", they were a hundred lines without one value.
+        cell = _CELL.match(name) if ctype == "DataItemControl" else None
+        if cell:
+            held = (_control_state(c, ctype) if time.time() < state_until else "")
+            if cell[2] not in table:
+                table[cell[2]] = []
+                if not needles:
+                    hits.append(("row", cell[2], "", ""))
+            table[cell[2]].append(f"{cell[1]} {held}" if held else cell[1])
             continue
-        if len(hits) >= CAP:
+        if ctype == "CustomControl" and _ROW.match(name):
+            continue
+        if snap is not None and ctype in ("ListItemControl", "DataItemControl") and name:
+            cells: list[str] = []
+            cells_of[id(c)] = (name, cells)
+            keep.append(c)                  # its id must stay its own
+            if len(hits) >= CAP and not needles:
+                truncated = True
+                break
+            hits.append((ctype, name, aid, cells))
+            continue
+        if needles and not any(n in name.lower() for n in needles):
+            continue
+        if len(hits) >= CAP and not needles:
             truncated = True
             break
-        hits.append((ctype, name, aid))
+        hits.append((ctype, name, aid, _control_state(c, ctype)
+                     if time.time() < state_until else ""))
+    if needles:
+        hits = [x for x in hits if not isinstance(x[3], list)
+                or any(n in " ".join([x[1], *x[3]]).lower() for n in needles)]
+        truncated = len(hits) > CAP
+        hits = hits[:CAP]
+        hits += [("row", k, "", "") for k, cells in table.items()
+                 if any(n in f"row {k} {' '.join(cells)}".lower() for n in needles)][:CAP]
     # Same-named controls are numbered [k/N] in this order, so the model can
     # say "the 3rd" — or better, name a neighbour — instead of reaching for
     # a screenshot and pixel coordinates when a name alone is ambiguous.
     counts: dict[str, int] = {}
-    for _, n, _ in hits:
+    for _, n, _, _ in hits:
         counts[n] = counts.get(n, 0) + 1
     seen: dict[str, int] = {}
     full = _full()
-    for ctype, name, aid in hits:
+    shown_rows = []
+    for ctype, name, aid, state in hits:
+        if ctype == "row":
+            shown_rows.append(f"  Row {name}: " + " · ".join(table[name]))
+            rows.append(shown_rows[-1])
+            continue
         tag = ""
         if name and counts[name] > 1:
             seen[name] = seen.get(name, 0) + 1
             tag = f" [{seen[name]}/{counts[name]}]"
-        shown = (name if full else name[:48 - len(tag)]) + tag
-        rows.append(f"  {ctype[:20]:<20} {shown:<48} "
-                    f"{('id=' + (aid if full else aid[:18])) if aid else ''}")
+        # A cut summary cost a picture to read the rest of it.
+        most = 200 if _BRIEF and ctype == "TextControl" else 48 - len(tag)
+        shown = (name if full else name[:most]) + tag
+        ident = ("id=" + (aid if full else aid[:18])) if aid else ""
+        rows.append(f"  {ctype} {shown} {ident}".rstrip() if _BRIEF else
+                    f"  {ctype[:20]:<20} {shown:<48} {ident}")
+        if isinstance(state, list):
+            state = "· " + " · ".join(state) if state else ""
+        shown_rows.append(rows[-1] + (f"  {state}" if state else ""))
     title = locator.window_title(h)
+    whole = not needle and only_named and not truncated and not scan.get("truncated")
+    changed = _changes(h, shown_rows) if args.get("follow") and whole and not moved else None
+    if whole:
+        _told[h] = shown_rows
+    if args.get("changes_only") and changed is None:
+        return _ok("UNKNOWN what changed.")
     out = [f"{title} — {len(rows)} controls"
            + (f" matching {needle!r}" if needle else "")
            + (f" ({unnamed} unnamed)" if unnamed else "")]
-    out += rows
+    if part:
+        share = f"about {part[1]:.0f}% of it is" if isinstance(part[1], float) else "only some rows are"
+        out.append(f"! INCOMPLETE LIST: {repr(part[0]) if part[0] else 'a list here'} is longer than its window, {share} "
+                   f"in view, and rows out of view are NOT below. Before adding up, "
+                   f"counting or concluding something is missing, read it whole: "
+                   f"the same call with all=true (a filter works too).")
+    if part and _BRIEF:
+        out[1] = (f"! INCOMPLETE LIST: {repr(part[0]) if part[0] else 'a list here'} is longer than its window "
+                  f"and only rows in view are listed. Before adding up, counting or concluding "
+                  f"something is missing, use all=true.")
+    if changed is not None:
+        _observed("\n".join([title, *rows]))
+        if not changed:
+            return _ok(f"{title} — its {len(rows)} controls are as they were.")
+        out[0] = f"{title} — changed since you last saw its controls (the other {max(len(rows) - len(changed), 0)} are as they were):"
+        return _ok(_unmarked("\n".join(out[:1] + changed + out[1:])))
+    if moved:
+        out.insert(0, moved)
+    out += shown_rows
+    if table:
+        out.append("\n(Table: a cell's name is '<column> Row <n>', to click or set it.)")
     repeated = sum(1 for n, k in counts.items() if n and k > 1)
     if repeated:
-        out.append(f"\n{repeated} name(s) repeat, marked [k/N]. Choose one with "
+        out.append(f"\n{repeated} name(s) repeat, marked [k/N]: choose with index=k or near=<a name beside it>."
+                   if _BRIEF else
+                   f"\n{repeated} name(s) repeat, marked [k/N]. Choose one with "
                    f"click(name=..., index=k) — k counts in this order — or "
                    f"near='<name of a control beside it>', which still works "
                    f"after the page changes. Never coordinates.")
@@ -354,12 +618,12 @@ async def find_controls(args: dict[str, Any]) -> dict:
     # answering it here removes a whole turn from the common path.
     others = [w["title"] for w in locator.list_windows()
               if w["hwnd"] != h][:8]
-    if others:
+    if others and not _BRIEF:
         out.append("\nOther windows open: " + " | ".join(t[:34] for t in others))
     # Seen: the window, its controls, the other windows - not the filter
     # word, which is the caller's own and would pass as a name on screen.
-    _observed("\n".join([title, *rows, *others]))
-    return _ok("\n".join(out))
+    _observed("\n".join([title, *rows, *([] if _BRIEF else others)]))
+    return _ok(_unmarked("\n".join(out)))
 
 
 @tool("read_labels",
@@ -381,6 +645,63 @@ async def read_labels(args: dict[str, Any]) -> dict:
     text = "\n".join(f"  {lab}" for lab in labels.values())
     _observed(text)
     return _ok(text)
+
+
+#: Controls whose own rectangle holds what their name says.
+_SHOWN_BY_NAME = {"ButtonControl", "TextControl", "EditControl", "ComboBoxControl", "CheckBoxControl",
+                  "RadioButtonControl", "ListItemControl", "DataItemControl", "TreeItemControl",
+                  "TabItemControl", "MenuItemControl", "HyperlinkControl", "SpinnerControl",
+                  "HeaderItemControl", "HeaderControl", "SplitButtonControl", "SliderControl",
+                  "ProgressBarControl", "StatusBarControl", "MenuBarControl"} | _FURNITURE
+
+
+def _drawn_unnamed(h: int, img, corner: tuple[int, int]) -> bool:
+    """Is something drawn in this window that no named control accounts for: a
+    chart, a game, a photo? Then its control list alone is not enough."""
+    from PIL import Image, ImageChops, ImageFilter
+    W, H = img.size
+    gw, gh = max(1, W // 32), max(1, H // 32)
+    grey = img.convert("L").resize((gw * 8, gh * 8), Image.BILINEAR)
+    # Busy: light and dark close together. Flat areas and borders are not.
+    span = ImageChops.subtract(grey.filter(ImageFilter.MaxFilter(3)), grey.filter(ImageFilter.MinFilter(3)))
+    busy = span.point(lambda v: 255 if v > 32 else 0).resize((gw, gh), Image.BOX)
+    cells = busy.load()
+    area = [0, 0, W, H]
+    known = []
+    try:
+        for c in locator.walk(locator.uia_root(h), max_depth=40, max_nodes=2500, budget_s=1.5):
+            snap = getattr(c, "snapshot", None)
+            if snap is None:
+                return True
+            x1, y1, x2, y2 = snap["rect"]
+            box = (x1 - corner[0], y1 - corner[1], x2 - corner[0], y2 - corner[1])
+            kind = snap["ControlTypeName"]
+            if kind == "DocumentControl" and (x2 - x1) * (y2 - y1) > W * H / 3:
+                area = [max(box[0], 0), max(box[1], 0), min(box[2], W), min(box[3], H)]   # a web page: not the browser around it
+            elif kind in _SHOWN_BY_NAME and (snap["Name"].strip() or kind in ("EditControl", "ComboBoxControl")
+                                             or kind in _FURNITURE) and not (
+                    # A single "button" as big as the window says nothing about what is in it.
+                    kind == "ButtonControl" and (x2 - x1) * (y2 - y1) > W * H / 5):
+                known.append(box)
+    except Exception:
+        return True
+    left = 0
+    seen = [[False] * gw for _ in range(gh)]
+    for x1, y1, x2, y2 in known:
+        for y in range(max(0, (y1 - 10) * gh // H), min(gh, (y2 + 10) * gh // H + 1)):
+            for x in range(max(0, (x1 - 10) * gw // W), min(gw, (x2 + 10) * gw // W + 1)):
+                seen[y][x] = True
+    # Window frame and title bar are nobody's question.
+    top = 3 if area == [0, 0, W, H] else 0
+    total = 0
+    for y in range(gh):
+        for x in range(gw):
+            px, py = x * W // gw, y * H // gh
+            if not (area[0] <= px < area[2] and area[1] <= py < area[3]) or y < top or x in (0, gw - 1) or y == gh - 1:
+                continue
+            total += 1
+            left += not seen[y][x] and cells[x, y] > 40
+    return left > max(6, total * 0.012)
 
 
 @tool("screenshot",
@@ -437,6 +758,10 @@ async def screenshot(args: dict[str, Any]) -> dict:
         shot = sct.grab(region or primary)
         img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
+    if args.get("if_needed") and h and not _drawn_unnamed(h, img, (region["left"], region["top"])):
+        return _ok("(No picture sent: all that is drawn in this window is in the list above. "
+                   "Take a screenshot only if you need how it looks.)")
+
     # Under the data root, not next to the source: a one-file build unpacks
     # its code into a temp directory that is deleted on exit, so screenshots
     # written beside __file__ would vanish with it.
@@ -479,7 +804,10 @@ async def screenshot(args: dict[str, Any]) -> dict:
     _shots["tokens"] += vt
     _last_shot[key] = (fp, _t.time(), (preview.width, preview.height))
 
-    note = (f"Screenshot of {what}, {img.width}x{img.height} px, "
+    note = (f"Picture of {what}, {preview.width}x{preview.height} px."
+            + (f" In front is another window: {fg!r}." if h and fg != locator.window_title(h) else "")
+            if _BRIEF else
+            f"Screenshot of {what}, {img.width}x{img.height} px, "
             f"saved full-size to {path}. Shown at {preview.width}x{preview.height} "
             f"(~{vt} visual tokens; screenshot #{_shots['count']} this task). "
             f"Focused window: {fg!r}. To act on what you see, use find_controls "
@@ -710,6 +1038,12 @@ async def wait_for_reply(args: dict[str, Any]) -> dict:
 # desktop — acting
 # ---------------------------------------------------------------------------
 
+#: Said after a real mouse click that changed nothing on screen.
+_NO_EFFECT = (", but NOTHING visibly changed. The app may have ignored the click: "
+              "check before going on, and use a keyboard shortcut or the enter "
+              "key instead of clicking again")
+
+
 @tool("click",
       "Click a control by NAME (never coordinates). When several share the "
       "name (find_controls marks them [k/N]): index=k picks the k-th in that "
@@ -753,6 +1087,8 @@ async def click(args: dict[str, Any]) -> dict:
     seen = ("" if res.locator_type != "vision:ground" or res.verified is None
             else ", verified" if res.verified
             else ", NOT verified: nothing visibly changed, look before going on")
+    if res.visible is False:
+        seen = _NO_EFFECT
     return _ok(f"Clicked {name!r}{which} via {res.locator_type} "
                f"({res.method}){seen}.")
 
@@ -792,15 +1128,20 @@ async def press_key(args: dict[str, Any]) -> dict:
 # desktop — several actions in one call
 # ---------------------------------------------------------------------------
 
-_STEP_KINDS = ("click", "double_click", "right_click", "scroll", "type", "key",
-               "focus", "wait", "wait_for")
+_STEP_KINDS = ("click", "double_click", "right_click", "hover", "set", "scroll", "drag",
+               "type", "key", "focus", "wait", "wait_for")
 #: One call, not one task: a longer list is split by the model into more
 #: calls, which also keeps each report readable.
 _MAX_STEPS = 150
 #: Pause between steps so the app can react to one before the next lands.
 #: Replay uses 0.6; a model-composed batch usually targets an app it has
 #: just looked at, so a little less is enough. Per-step settle= overrides.
-_SETTLE_S = 0.35
+_SETTLE_S = 0.2
+#: After these nothing new has to appear before the next step can begin.
+_QUICK_STEPS = {"set": 0.02, "type": 0.05, "focus": 0.05, "key": 0.08}
+#: A control the previous step brings up may take a moment, so a step waits for
+#: its own target instead of every step waiting for the slowest program.
+_APPEAR_S = 2.0
 
 _STOP_MSG = ("STOP: the user asked to stop. Abandon the task and report "
              "what was done.")
@@ -860,8 +1201,8 @@ def _verify_for(s: dict):
 
 def _describe_step(s: dict) -> str:
     k = s.get("do")
-    if k in ("click", "double_click", "right_click", "scroll"):
-        return f"{k} {str(s.get('name') or '')[:32]!r}"
+    if k in ("click", "double_click", "right_click", "scroll", "hover", "set", "drag"):
+        return f"{k} {str(s.get('name') or s.get('until') or '')[:32]!r}"
     if k == "type":
         return f"type {str(s.get('text') or '')[:24]!r}"
     if k == "key":
@@ -873,7 +1214,90 @@ def _describe_step(s: dict) -> str:
     return str(k)
 
 
-def _run_one_step(s: dict, default_window: str) -> tuple[bool, str]:
+def _amount(s: dict) -> int:
+    try:
+        return max(1, int(s.get("amount") or 3))
+    except (TypeError, ValueError):
+        return 3
+
+
+def _appearing(look, done):
+    """Look again for a moment when the target is not there yet."""
+    end = time.time() + _APPEAR_S
+    while True:
+        r = look()
+        if done(r) or time.time() > end or should_stop():
+            return r
+        time.sleep(0.1)
+
+
+def _scroll_until(s: dict, scope: int, inside) -> tuple[bool, str]:
+    from core import pages
+    ok, what = pages.scroll_until(scope, str(s["until"]).strip(), inside,
+                                   s.get("direction") or "down",
+                                   lambda: bool(_blocked()))
+    return ok, what if what == "stopped" else f"scroll until {str(s['until'])[:40]!r}: {what}"
+
+
+def _look_of_front() -> tuple:
+    """The window in front and all that can be told of it, to compare later."""
+    h = locator.foreground_window()
+    try:
+        locator.invalidate_cache(h)
+        return (h, tuple((x["Name"], x["ControlTypeName"], x["rect"], x["value"], x["selected"]) for x in (
+            getattr(c, "snapshot", None) for c in locator.walk(
+                locator.uia_root(h), max_depth=40, max_nodes=2500, budget_s=1.0)) if x))
+    except Exception:
+        return (h, ())
+
+
+def _wait_until_done(secs: float, before: tuple | None) -> tuple[bool, str]:
+    """A wait ends early once what the last step did can be seen and has come
+    to rest. Agents ask for a round second to be safe, eleven times a job."""
+    t0, last, since = time.time(), None, time.time()
+    rest = max(0.3, secs / 4)
+    while time.time() - t0 < secs:
+        if should_stop():
+            return False, "stopped"
+        time.sleep(max(0.0, min(0.1, secs - (time.time() - t0))))
+        if before is None or not before[1]:
+            continue
+        now = _look_of_front()
+        if now != last:
+            last, since = now, time.time()
+        elif now != before and time.time() - since >= rest:
+            return True, f"waited {time.time() - t0:.1f}s: it has changed and is still"
+    return True, f"waited {secs:g}s"
+
+
+def _drag(s: dict, scope: int) -> tuple[bool, str]:
+    """From one named thing to another, so that nobody has to read positions
+    off a picture. side= says which part of the target: above or below it."""
+    from core.schema import Locator, LocatorType
+    name, to = str(s.get("name") or "").strip(), str(s.get("to") or "").strip()
+    if not to:
+        return False, "drag step needs to=, the name of what to drop it on"
+    ends = []
+    for n, extra in ((name, {"near": s.get("near"), "index": s.get("index")}), (to, {"near": s.get("to_near")})):
+        value = {"name": n, "control": None, **{k: v for k, v in extra.items() if v}}
+        rr = _appearing(lambda: locator.resolve([Locator(LocatorType.UIA_NAME_TYPE, value)], scope), lambda r: r.ok)
+        if not rr.ok:
+            return False, f"drag: {n!r}: {rr.reason or 'no control with that name'}"
+        ends.append(rr.element)
+    top = actuator._root_owner(scope) if scope else 0
+    if top and not actuator.focus_window(top):
+        return False, "could not bring the window to the front"
+    l, t, rr_, b = ends[1].rect
+    side = str(s.get("side") or "").lower()
+    x, y = ends[1].click_point()
+    # Inside the target's own edge: past it may already be something else.
+    edge = max(2, min(6, (b - t) // 6))
+    y = t + edge if side == "above" else b - edge if side == "below" else y
+    r = actuator.pointer_path([[ends[0].click_point(), (x, y)]], "drag")
+    return r.ok, (f"dragged {name!r} to {side + ' ' if side else ''}{to!r}" if r.ok else f"drag: {r.detail}")
+
+
+def _run_one_step(s: dict, default_window: str, before: tuple | None = None) -> tuple[bool, str]:
     """Execute one step. Returns (ok, what happened) — never raises.
 
     key, type, focus and wait mirror the single-action tools exactly, so a
@@ -889,12 +1313,7 @@ def _run_one_step(s: dict, default_window: str) -> tuple[bool, str]:
             secs = max(0.0, min(60.0, float(s.get("seconds") or 1)))
         except (TypeError, ValueError):
             secs = 1.0
-        end = time.time() + secs
-        while time.time() < end:
-            if should_stop():
-                return False, "stopped"
-            time.sleep(max(0.0, min(0.25, end - time.time())))
-        return True, f"waited {secs:g}s"
+        return _wait_until_done(secs, before)
     if kind == "key":
         keys = str(s.get("keys") or "").strip()
         if not keys:
@@ -938,8 +1357,22 @@ def _run_one_step(s: dict, default_window: str) -> tuple[bool, str]:
         ok = act.check(verify, scope)
         return bool(ok), ("it is there" if ok else "it did not appear in time")
     name = str(s.get("name") or "").strip()
+    if not name and kind == "scroll":
+        # The window itself: its middle is where a person would turn the wheel.
+        if not scope:
+            return False, "scroll needs a window"
+        from core.locator import Element
+        if s.get("until"):
+            return _scroll_until(s, scope, None)
+        if not actuator.focus_window(actuator._root_owner(scope)):
+            return False, "could not bring the window to the front"
+        r = actuator.scroll(Element(rect=locator.window_rect(scope), hwnd=scope),
+                            s.get("direction") or "down", _amount(s))
+        return r.ok, "scrolled the window"
     if not name:
         return False, f"{kind} step needs name="
+    if kind == "drag":
+        return _drag(s, scope)
     control = s.get("control") or s.get("control_type") or None
     value: dict[str, Any] = {"name": name, "control": control}
     if s.get("index"):
@@ -947,23 +1380,55 @@ def _run_one_step(s: dict, default_window: str) -> tuple[bool, str]:
     if s.get("near"):
         value["near"] = s.get("near")
     locs = [Locator(LocatorType.UIA_NAME_TYPE, value)]
+    if kind in ("set", "hover") or (kind == "scroll" and s.get("until")):
+        rr = _appearing(lambda: locator.resolve(locs, scope),
+                        lambda r: r.ok or kind == "scroll")
+        if not rr.ok and kind == "scroll":
+            return _scroll_until(s, scope, None)    # what to look for is clear
+        if not rr.ok:
+            return False, f"{kind} {name!r}: {rr.reason or 'no control with that name'}"
+        if kind == "scroll":
+            return _scroll_until(s, scope, rr.element)
+        if kind == "hover":
+            top = actuator._root_owner(scope) if scope else 0
+            if top and not actuator.focus_window(top):
+                return False, "could not bring the window to the front"
+            r = actuator.pointer_path([[rr.element.click_point()]], "move")
+            return r.ok, f"the mouse is over {name!r}"
+        if s.get("value") is None:
+            return False, "set step needs value="
+        from core import setter
+        if s.get("find"):
+            ok, now = setter.replace_text(rr.element, str(s["find"]), str(s["value"]))
+        else:
+            ok, now = setter.set_value(rr.element, s["value"])
+        if ok and s.get("enter"):
+            top = actuator._root_owner(scope) if scope else 0
+            if top and not actuator.focus_window(top):
+                return False, f"set {name!r}, but could not bring the window to the front for enter"
+            try:
+                rr.element.control.SetFocus()
+            except Exception:
+                pass
+            ok = actuator.press_key("enter").ok
+            now += ", pressed enter"
+        return ok, (f"set {name!r}: now {now}" if ok else f"set {name!r}: {now}")
     action = {"click": Action.CLICK, "double_click": Action.DOUBLE_CLICK,
               "right_click": Action.RIGHT_CLICK, "scroll": Action.SCROLL}[kind]
     args: dict[str, Any] = {}
     if kind == "scroll":
-        try:
-            amount = int(s.get("amount") or 3)
-        except (TypeError, ValueError):
-            amount = 3
-        args = {"direction": s.get("direction") or "down", "amount": amount}
+        args = {"direction": s.get("direction") or "down", "amount": _amount(s)}
     step = Step(action=action, intent=f"{kind} {name!r}", locators=locs,
                 args=args, verify=verify, optional=bool(s.get("optional")))
-    r = act.do_step(step, scope, prefer="invoke")
+    r = _appearing(lambda: act.do_step(step, scope, prefer="invoke"),
+                   lambda r: r.ok or r.error != "no locator resolved")
     if not r.ok:
         return False, f"{kind} {name!r}: {r.error}"
     tail = f" via {r.locator_type} ({r.method})"
     if r.verified is True:
         tail += ", verified"
+    if getattr(r, "visible", None) is False:
+        tail += _NO_EFFECT
     return True, f"{kind} {name!r}{tail}"
 
 
@@ -972,7 +1437,13 @@ def _run_one_step(s: dict, default_window: str) -> tuple[bool, str]:
       'waits — far faster than one call each. steps is JSON, in order: '
       '[{"do":"focus","title":"WhatsApp"},{"do":"click","name":"Yeni sohbet"},'
       '{"do":"type","text":"Furkan"},{"do":"key","keys":"enter"}]. Kinds: click, '
-      'double_click, right_click, scroll, type, key, focus, wait (seconds=), '
+      'double_click, right_click, hover, set (name=, value=: puts text in a field, '
+      'picks a dropdown entry, ticks a box with on/off, moves a slider, enters a '
+      'date - no click needed, works in the background, checked afterwards; '
+      'with find= only that part of a longer text is changed), '
+      'drag (name=, to= the name of what to drop it on, side=above/below), '
+      'scroll (until=text scrolls until that text is in view), type, key, focus, '
+      'wait (seconds=), '
       'wait_for (expect= or gone= a control name). Per step: window=, control=, '
       'index=k or near=<neighbour name> when names repeat (as in click), '
       'expect= (a name that must appear afterwards), gone=, optional=true, '
@@ -1025,6 +1496,7 @@ async def do_steps(args: dict[str, Any]) -> dict:
     #: after a failure. A FAIL row quotes the step's own name and is not.
     seen_rows: list[str] = []
     done, failed_at, halted = 0, 0, ""
+    before = None                   # the window before the step a wait follows
     for i, s in enumerate(steps, 1):
         if i > 1:
             b = _blocked()
@@ -1032,8 +1504,10 @@ async def do_steps(args: dict[str, Any]) -> dict:
                 halted = b
                 break
         _note(f"step {i}/{len(steps)}: {_describe_step(s)}"[:80])
+        if i < len(steps) and steps[i].get("do") == "wait" and s.get("do") != "wait":
+            before = _look_of_front()
         try:
-            ok, what = _run_one_step(s, default_window)
+            ok, what = _run_one_step(s, default_window, before)
         except Exception as e:
             ok, what = False, f"{type(e).__name__}: {e}"
         if ok:
@@ -1050,10 +1524,10 @@ async def do_steps(args: dict[str, Any]) -> dict:
                 break
         try:
             settle = (float(s.get("settle")) if s.get("settle") is not None
-                      else _SETTLE_S)
+                      else _QUICK_STEPS.get(s.get("do"), _SETTLE_S))
         except (TypeError, ValueError):
             settle = _SETTLE_S
-        if settle > 0 and i < len(steps):
+        if settle > 0 and i < len(steps) and steps[i].get("do") != "wait":
             time.sleep(max(0.0, min(10.0, settle)))
 
     out = [f"{done}/{len(steps)} steps in {time.time() - t0:.1f}s"] + lines
@@ -1437,6 +1911,11 @@ async def mouse_path(args: dict[str, Any]) -> dict:
     except (TypeError, ValueError):
         frame = (0, 0)
     L, T, W, H = region
+    # No frame given: the coordinates were read off the picture of this window
+    # that was shown last, so its size is the frame.
+    shown = _last_shot.get(f"win:{h}")
+    if frame == (0, 0) and shown and window:
+        frame = shown[2]
     fw, fh = (frame[0] or W), (frame[1] or H)
     set_note = ""
     sid = str(args.get("strokes_from") or "").strip()
@@ -1490,6 +1969,8 @@ async def mouse_path(args: dict[str, Any]) -> dict:
     _note(f"{verb} {n} point(s) in {title[:36]}")
     if not r.ok:
         return _ok(f"Failed: {r.detail}")
+    if _BRIEF:
+        return _ok({"drag": "Dragged.", "click": "Clicked.", "move": "The mouse is there."}[action])
     return _ok(f"{verb.capitalize()} {len(strokes)} stroke(s), {n} point(s) in "
                f"{title!r}{set_note} ({r.detail}, {r.latency_ms:.0f}ms). Take "
                f"screenshot(window={title[:30]!r}) to check the result.")

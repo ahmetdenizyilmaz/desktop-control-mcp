@@ -30,6 +30,7 @@ before the app moved its tools in-process; it is kept for reference only.
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -37,9 +38,14 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import mcp.types as T                                    # noqa: E402
-from mcp.server import Server                            # noqa: E402
-from mcp.server.stdio import stdio_server                # noqa: E402
+#: Driven by a host program: it needs three messages, not the whole library.
+_LIGHT = bool(os.environ.get("AGI_AGENT_OWNER", "").strip())
+if _LIGHT:
+    from light_mcp import Server, pipes, types as T      # noqa: E402
+else:
+    import mcp.types as T                                # noqa: E402
+    from mcp.server import Server                        # noqa: E402
+    from mcp.server.stdio import stdio_server            # noqa: E402
 
 import tools_sdk                                         # noqa: E402
 from core.arbiter import Arbiter                         # noqa: E402
@@ -72,6 +78,12 @@ The rest of these instructions are the engine's own operating notes.
 
 """
 
+#: Set by a host that shares one desktop between several agents (TesaWorks):
+#: whose name the screen overlay shows, and whether ESC+ESC ends this process's
+#: control for good instead of until the next acting call.
+_OWNER = os.environ.get("AGI_AGENT_OWNER", "").strip() or "AGI Agent (MCP)"
+_STICKY_ABORT = os.environ.get("AGI_AGENT_STICKY_ABORT") == "1"
+
 _arbiter: Arbiter | None = None
 _started = False
 
@@ -82,10 +94,12 @@ def _ensure_control() -> str | None:
     if _started and _arbiter is not None and not _arbiter.aborted:
         return None
     if _arbiter is not None and _arbiter.aborted:
+        if _STICKY_ABORT:
+            return "STOP: the user pressed ESC+ESC. Abandon the task and report."
         # ESC+ESC is sticky by design; a fresh task needs a fresh arbiter.
         _release()
     if _arbiter is None:
-        _arbiter = Arbiter(owner="AGI Agent (MCP)")
+        _arbiter = Arbiter(owner=_OWNER)
     if not _arbiter.start():
         detail = _arbiter.state.detail
         _arbiter = None
@@ -186,7 +200,7 @@ async def _call_tool(name: str, arguments: dict | None):
                      "wait for the answer before continuing:\n" + q)
     if name == "notify_user":
         return _text(f"Tell the user: {args.get('message', '')}")
-    if name not in _READ_ONLY:
+    if name not in _READ_ONLY or args.get("all"):      # all=true scrolls
         denied = _ensure_control()
         if denied:
             return _text(denied)
@@ -195,6 +209,31 @@ async def _call_tool(name: str, arguments: dict | None):
     except Exception as e:
         return _text(f"{name} failed: {type(e).__name__}: {e}")
     return _content(result)
+
+
+def _keep_pipe_private() -> None:
+    """Move the protocol's pipe off the process's standard input (Windows).
+
+    One thread always sits in a read on that pipe. While it does, Windows
+    blocks every other use of the same pipe, and each C runtime that a newly
+    imported library brings along asks about standard input as it loads. So
+    the first screenshot (numpy) and the first read_labels (torch) stood still
+    until the client happened to send another message: 60 s, its own timeout.
+    The pipe is now read through a private copy and standard input is NUL,
+    which also stops a child process from swallowing the client's messages.
+    """
+    if sys.platform != "win32":
+        return
+    import ctypes
+    import msvcrt
+    pipe = os.dup(0)
+    nul = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(nul, 0)
+    os.close(nul)
+    k32 = ctypes.windll.kernel32
+    k32.SetStdHandle.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    k32.SetStdHandle(0xFFFFFFF6, msvcrt.get_osfhandle(0))    # STD_INPUT_HANDLE
+    sys.stdin = os.fdopen(pipe, "r", encoding="utf-8")
 
 
 async def _main() -> None:
@@ -209,4 +248,11 @@ async def _main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(_main())
+    _keep_pipe_private()
+    if _LIGHT:
+        try:
+            server.serve(*pipes())
+        finally:
+            _release()
+    else:
+        asyncio.run(_main())

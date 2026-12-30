@@ -37,6 +37,9 @@ class StepResult:
     #: failed, and real input was used instead. Worth recording — an app that
     #: fakes invoke should be remembered so later steps skip straight to input.
     fell_back: bool = False
+    #: False when a real mouse click was sent and nothing at all changed in the
+    #: window afterwards. SendInput reports success even when a page ignores it.
+    visible: bool | None = None
 
     def summary(self) -> str:
         bits = [f"{'ok ' if self.ok else 'FAIL'} {self.action}"]
@@ -97,6 +100,30 @@ def check(verify: Verify | None, scope_hwnd: int | None = None) -> bool | None:
 # Single step
 # ---------------------------------------------------------------------------
 
+_CLOSE_NAMES = {"close", "close tab", "close window", "kapat", "sekmeyi kapat",
+                "pencereyi kapat"}
+_BROWSER_CLASSES = ("Chrome_WidgetWin_1", "MozillaWindowClass")
+
+
+def closes_browser(el: Element, scope_hwnd: int | None) -> bool:
+    """Is this the browser's own close button rather than one on the page?
+
+    Asked to dismiss a popup on a shopping site, an agent clicked the first
+    "Kapat" it was given. That was Chrome's: every tab was lost.
+    """
+    hwnd = scope_hwnd or el.hwnd
+    if not hwnd or (el.name or "").strip().lower() not in _CLOSE_NAMES:
+        return False
+    if locator.window_class(hwnd) not in _BROWSER_CLASSES:
+        return False
+    if (el.automation_id or "").startswith("view_"):      # Chromium's own UI
+        return True
+    _, top, right, _ = locator.window_rect(hwnd)
+    x1, y1, x2, y2 = el.rect
+    # The title bar's corner button, in any browser.
+    return abs(y1 - top) <= 24 and abs(right - x2) <= 24 and y2 - y1 <= 120
+
+
 def do_step(step: Step, scope_hwnd: int | None = None,
             order: list[int] | None = None,
             params: dict | None = None,
@@ -105,6 +132,7 @@ def do_step(step: Step, scope_hwnd: int | None = None,
     t0 = time.time()
     res = StepResult(ok=False, step_intent=step.intent, action=step.action.value)
     params = params or {}
+    before: dict = {}
 
     # --- actions that need no element ------------------------------------
     # Web steps carry a DOM selector, which the browser resolves itself. Sent
@@ -143,11 +171,34 @@ def do_step(step: Step, scope_hwnd: int | None = None,
         # --- act ----------------------------------------------------------
         el = rr.element
         a = step.action.value
+        if a in ("click", "double_click") and closes_browser(el, scope_hwnd):
+            res.error = (f"{el.name!r} here is the browser's own close button: it "
+                         "closes the tab or the whole window. Close a popup on "
+                         "the page with the escape key. To really close the "
+                         "browser, press alt+f4")
+            res.elapsed_s = time.time() - t0
+            return res
+
+        # Clicking into a field only shows a caret, which is too small to count
+        # as a change: there is nothing to check, so no time is spent on it.
+        field_like = any(k in str(el.control_type or "")
+                         for k in ("Edit", "ComboBox", "Document"))
+
+        def note_before() -> None:
+            if field_like:
+                return
+            try:
+                before.update(grounding._observe(None, el.rect, scope_hwnd or el.hwnd))
+            except Exception:
+                before.clear()              # no baseline: say nothing about it
+
         try:
             if a == "click":
-                out = actuator.click(el, "left", prefer=prefer)
+                out = actuator.click(el, "left", prefer=prefer,
+                                     before_input=note_before)
             elif a == "right_click":
-                out = actuator.click(el, "right", prefer="inject")
+                out = actuator.click(el, "right", prefer="inject",
+                                     before_input=note_before)
             elif a == "double_click":
                 out = actuator.double_click(el)
             elif a == "scroll":
@@ -166,6 +217,9 @@ def do_step(step: Step, scope_hwnd: int | None = None,
     # --- verify -----------------------------------------------------------
     if res.ok:
         res.verified = check(step.verify, scope_hwnd)
+        if res.verified is None and res.element is not None and before:
+            res.visible, _ = grounding._verify(
+                None, res.element.rect, scope_hwnd or res.element.hwnd, before, 1.0)
 
         # An invoke that returns cleanly is not proof it did anything. Tk
         # publishes a real InvokePattern whose Invoke() silently no-ops, so
