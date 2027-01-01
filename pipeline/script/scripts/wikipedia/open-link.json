@@ -7,6 +7,11 @@
     "link": "Current events",
     "page": "Portal:Current events"
   },
+  "param_help": {
+    "url": "the Wikipedia page to open",
+    "link": "the link to click, as it reads on the page",
+    "page": "a word from the title of the page that opens"
+  },
   "trust": "draft",
   "listed": true,
   "tags": [

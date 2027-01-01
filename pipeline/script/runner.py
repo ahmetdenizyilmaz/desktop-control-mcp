@@ -44,6 +44,7 @@ already said no.
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -287,6 +288,11 @@ class Report:
     bought: dict[str, int] = field(default_factory=dict)
     #: steps a stronger model rescued, for the report
     rescued: list[str] = field(default_factory=list)
+    #: What a rescue did that WORKED, for the host to write into the script
+    #: in place of the stuck step: {"where": the step, "steps": the helper's
+    #: steps as JSON, "why": its note}. A rescue that found the step already
+    #: done leaves nothing here - there is no step to write in its place.
+    fixes: list[dict] = field(default_factory=list)
     observations: dict[str, dict] = field(default_factory=dict)
     checkpoints: list[str] = field(default_factory=list)
     stopped: bool = False
@@ -410,6 +416,8 @@ class Runner:
         #: Set by a `wait_message` with `authorizes: true`: the person wrote
         #: the go-ahead in their own chat. Unlocks the commit guard.
         self.authorized = ""
+        #: What this run read off the screen: an SMS code, a captured text.
+        self._read: set[str] = set()
         #: Where the last click landed, for `nearest: "last"`.
         self._last_point: tuple[int, int] | None = None
         self._last_label: str | None = None
@@ -599,6 +607,10 @@ class Runner:
                 self._verify(step, values, where)
             note = str(plan.get("why", ""))[:160]
             self.report.rescued.append(f"{where}: {note}")
+            fix = [step_json(s) for s in steps]
+            if not self._says_read(fix):
+                self.report.fixes.append({"where": where, "why": note,
+                                          "steps": fix})
             return f"rescued by {self.helper.name}: {note}"
         except (StepFailed, ScriptError) as exc:
             done = [o.detail[:100] for o in self.report.outcomes[n_before:]
@@ -608,6 +620,14 @@ class Runner:
             return ""
         finally:
             self._rescuing = False
+
+    def _says_read(self, steps: list[dict]) -> bool:
+        """Do these steps spell out something this run read, such as the
+        code from an SMS? The host writes fixes into script files, and
+        people share those, so such a fix is used once and not kept."""
+        text = json.dumps(steps, ensure_ascii=False)
+        return any(json.dumps(r, ensure_ascii=False)[1:-1] in text
+                   for r in self._read if len(r.strip()) >= 3)
 
     def _scene_rows(self, cap: int = 160) -> list[str]:
         try:
@@ -1604,6 +1624,7 @@ class Runner:
                 fresh = [c for c, n in now_c.items() if n > base_c.get(c, 0)]
                 if fresh:
                     values[step.code_as] = fresh[-1]
+                    self._read.add(fresh[-1])
                     return f"code arrived ({len(fresh[-1])} digits)"
             # A new message can push old ones out of view and LOWER a count;
             # re-base on the lower number so the next arrival still counts.
@@ -1619,6 +1640,7 @@ class Runner:
         if not text:
             raise StepFailed("capture matched an element without text")
         values[step.save_as] = text
+        self._read.add(text)
         self.report.observations[step.save_as] = {
             "text": text, "where": where, "window": getattr(self.watcher, "hwnd", None),
             "source": el.source, "id": el.automation_id, "observed_at": time.time()}

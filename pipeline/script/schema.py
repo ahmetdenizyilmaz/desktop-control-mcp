@@ -326,6 +326,11 @@ class Script:
     name: str
     steps: list[Step]
     params: dict[str, str] = field(default_factory=dict)
+    #: What each parameter IS - "origin: departure city" - so a script
+    #: learned for Ankara→Fethiye is recognised for Fethiye→Ankara instead
+    #: of the task being planned again, and so the person can see what a
+    #: saved task lets them change. Keys are a subset of `params`.
+    param_help: dict[str, str] = field(default_factory=dict)
     version: int = 1
     trust: Trust = Trust.DRAFT
     description: str = ""
@@ -612,7 +617,8 @@ def _step(raw: Any, where: str) -> Step:
 
 
 #: The top-level keys `parse` reads itself. Anything else goes to `extra`.
-_TOP_KEYS = ("name", "version", "description", "params", "trust", "steps")
+_TOP_KEYS = ("name", "version", "description", "params", "param_help",
+             "trust", "steps")
 
 
 def parse(raw: Any, origin: str = "") -> Script:
@@ -635,12 +641,22 @@ def parse(raw: Any, origin: str = "") -> Script:
     for p in params:
         if not PARAM.fullmatch("{" + p + "}"):
             raise ScriptError(f"{name}: {p!r} is not a valid parameter name")
+    help_raw = raw.get("param_help") or {}
+    if not isinstance(help_raw, dict):
+        raise ScriptError(f"{name}: param_help must be an object mapping a "
+                          f"parameter name to what it is")
+    param_help = {str(k): str(v).strip() for k, v in help_raw.items()}
+    stray = sorted(set(param_help) - set(params))
+    if stray:
+        raise ScriptError(f"{name}: param_help names {stray}, which are not "
+                          f"parameters (declared: {sorted(params) or 'none'})")
 
     script = Script(
         name=name,
         steps=[_step(s, f"{name}.steps[{i}]")
                for i, s in enumerate(steps_raw)],
-        params=params, version=int(raw.get("version", 1) or 1),
+        params=params, param_help=param_help,
+        version=int(raw.get("version", 1) or 1),
         description=str(raw.get("description", "")),
         origin=origin,
         # Whatever the file claims, an import is a draft. Trust is local
@@ -649,6 +665,18 @@ def parse(raw: Any, origin: str = "") -> Script:
         extra={k: v for k, v in raw.items() if k not in _TOP_KEYS})
     check_params(script)
     return script
+
+
+def describe_params(script: Script) -> str:
+    """What a saved task lets the person change, in words: "origin
+    (departure city), destination (arrival city), date (travel date)".
+    One line, used wherever a script is offered to a decider or shown to
+    the person - it is what says a different city is the same script."""
+    bits = []
+    for k in script.params:
+        what = (script.param_help.get(k) or "").strip()
+        bits.append(f"{k} ({what})" if what else k)
+    return ", ".join(bits)
 
 
 def substitute(text: str, values: dict[str, str], where: str = "") -> str:

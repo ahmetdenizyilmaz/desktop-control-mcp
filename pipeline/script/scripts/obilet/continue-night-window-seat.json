@@ -1,12 +1,18 @@
 {
   "name": "obilet/continue-night-window-seat",
-  "version": 1,
-  "description": "Continue from the open Obilet seat map, choose a verified window seat for my night bus, and stop at passenger details or payment.",
+  "version": 8,
+  "description": "Find a night bus on Obilet from one city to another on a given date, pick a free window seat on the seat map, and stop at the passenger details or payment page without entering anything.",
   "params": {
     "origin": "Ankara",
     "destination": "Fethiye",
     "date": "29 September 2026",
     "night_window": "between 20:00 and 05:00"
+  },
+  "param_help": {
+    "origin": "departure city (Nereden)",
+    "destination": "arrival city (Nereye)",
+    "date": "travel date, like 29 September 2026",
+    "night_window": "the departure time window to accept"
   },
   "trust": "draft",
   "listed": true,
@@ -15,22 +21,44 @@
     "bus",
     "window seat",
     "night bus",
-    "Ankara",
-    "Fethiye"
+    "otobüs bileti",
+    "bus ticket",
+    "gece otobüsü",
+    "cam kenarı",
+    "koltuk seçimi"
   ],
   "logging": "full",
   "authored_by": "codex",
   "source_task": "Open Obilet. Find Ankara → Fethiye buses departing on 29 September 2026 at night. Verify a window seat from the seat map. Stop when personal      \n  > details or payment information are required. Enable full logging.\nPrevious attempt:\nobilet/bus-window-seat-2: 18 steps in 174.9s\n  FAILED obilet/bus-window-seat-2.steps[3].round1[1] (type): no element matched id 'destination-input', kind=edit, in the content. Visible: AI Modu düğmesi, AI Modu etkinken soru sormak için Enter tuşuna basın, Adres ve arama çubuğu, [profile name], Ana Sayfa, Ankara - Fethiye Koltuk Seçimi Ali Osman Ulusoy, Ankara Otobüs Bileti Fiyatları, Ankara Otobüs Firmaları - obilet.com, Başka bir ekranda görüntüle - sabitlendi, Bluetooth\n  FAILED obilet/bus-window-seat-2.steps[3] (observe): goal not reached in 8 rounds: Confirm the current results are for Ankara to Fethiye on 29 September 2026. Open a trip departing at night (between 20:00 and 05:00) only if its route, date, and departure time are shown on the page. If no matching trip is shown, do not open one.\nDo not repeat successful actions. Write only remaining work.",
   "verified": false,
+  "patched_by": "hand",
+  "patched_at": "2026-10-17 23:06",
   "steps": [
     {
+      "do": "open",
+      "app": "chrome",
+      "url": "https://www.obilet.com/",
+      "window": "obilet",
+      "timeout": 45.0
+    },
+    {
       "do": "observe",
-      "goal": "On the current Obilet seat map, verify it belongs to the {origin} to {destination} trip on {date}, departing {night_window}. Choose an available seat only if the seat map itself clearly identifies it as a window seat; if the route, date, time, or window position is unclear, do not select a seat. Continue only as far as the passenger details or payment form, then stop without entering personal or payment information.",
+      "goal": "On the Obilet bus search form set Nereden to {origin} (type it and pick the {origin} suggestion from the dropdown), set Nereye to {destination} (type it and pick the {destination} suggestion), open Gidiş Tarihi and pick {date} in the calendar, then click 'Otobüs Ara'. The form may still show a previous search: change every field that differs. Stop when the results list for {origin} - {destination} on {date} is shown.",
+      "rounds": 10,
+      "expect": {
+        "text": "KOLTUK SEÇ",
+        "area": "content"
+      }
+    },
+    {
+      "do": "observe",
+      "goal": "In the results, click 'KOLTUK SEÇ' on a trip whose departure time is {night_window} and whose route shows {origin} to {destination}. Close any promotional popup (X). Check the trip note (e.g. 'Perşembe'yi Cuma'ya bağlayan gece') matches {date}. On the seat map, the row of single seats (tekli, the lone row along the driver's side) are window seats; click a free single seat, choose 'Erkek' in the gender popup, then click 'ONAYLA VE DEVAM ET'. If a 'BİLET PAKETLERİ' popup appears click 'Paket seçmeden devam et'. Stop at the payment page; do not enter card details or click pay.",
       "rounds": 10,
       "expect": {
         "text": "Yolcu Bilgileri",
         "area": "content"
       }
     }
-  ]
+  ],
+  "note": "v8 = v4 restored. v5-v7 were written by takeover patches and a rescue fold: one hard-coded a day and dropped the city entry, so later runs kept the search the page remembered and still 'passed' every step."
 }

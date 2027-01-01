@@ -411,7 +411,12 @@ class Client:
                              f"one of {sorted(BACKENDS)}")
         self.backend = backend
         self.api_key = api_key or os.environ.get(spec["env"]) or ""
-        self.model = model or spec["model"]
+        # Any model that speaks the systemone protocol goes here. Cloudflare's
+        # Clef (`cloudflare/clef`, `cloudflare/clef-flash`) answers the same
+        # request shape through OpenRouter, so swapping it in is a name, not
+        # a branch. JEV_MODEL lets the standalone runners switch without an
+        # edit; the app passes the `jev_model` setting explicitly.
+        self.model = model or os.environ.get("JEV_MODEL") or spec["model"]
         self.account_id = ""
         if backend == "cloudflare":
             self.account_id = (account_id

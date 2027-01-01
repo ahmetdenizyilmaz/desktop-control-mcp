@@ -70,14 +70,17 @@ def jev_client(settings: dict):
     most of the difference between a 200 ms and a 400 ms decision."""
     from . import jev
     backend = settings.get("jev_backend") or "openrouter"
+    # Empty = the backend's own default (Jev). "cloudflare/clef" and
+    # "cloudflare/clef-flash" are the other systemone models OpenRouter serves.
+    model = (settings.get("jev_model") or "").strip()
     key_name, acct_name = JEV_SECRETS.get(backend, JEV_SECRETS["openrouter"])
     key, acct = _secret(key_name), _secret(acct_name)
-    tag = (backend, hashlib.sha256(key.encode()).hexdigest()[:12], acct)
+    tag = (backend, model, hashlib.sha256(key.encode()).hexdigest()[:12], acct)
     c = _clients.get(tag)
     if c is None:
         try:
             c = jev.Client(api_key=key or None, backend=backend,
-                           account_id=acct or None)
+                           model=model or None, account_id=acct or None)
         except ValueError:
             # Cloudflare without an account id: honest offline, not a crash.
             c = jev.Client(api_key=None, backend="openrouter", offline=True)

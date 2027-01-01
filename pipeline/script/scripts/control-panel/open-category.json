@@ -5,6 +5,9 @@
   "params": {
     "category": "System and Security"
   },
+  "param_help": {
+    "category": "the Control Panel category to open, as named on screen"
+  },
   "trust": "draft",
   "listed": true,
   "tags": [

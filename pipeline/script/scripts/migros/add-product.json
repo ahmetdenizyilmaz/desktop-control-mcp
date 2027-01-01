@@ -5,6 +5,9 @@
   "params": {
     "product": ""
   },
+  "param_help": {
+    "product": "the product to search for and add"
+  },
   "trust": "draft",
   "steps": [
     {

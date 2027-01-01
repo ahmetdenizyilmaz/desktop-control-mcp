@@ -30,6 +30,7 @@ Three things about HOW it runs, each learned the hard way:
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -38,6 +39,14 @@ from typing import Any, Callable
 
 from . import pipeline_bridge as bridge
 from . import paths
+
+
+def _fold(s: str) -> str:
+    """Case- and accent-insensitive, for matching a typed "Kutahya" against
+    the page's "Kütahya" (and the Turkish dotted/dotless i)."""
+    s = (s or "").replace("İ", "i").replace("I", "ı")
+    return (s.translate(str.maketrans("çğıöşüÇĞİÖŞÜâîû", "cgiosuCGIOSUaiu"))
+            .lower())
 
 #: A script is only run when Jev is at least this sure it is the right one.
 DEFAULT_MIN_CONFIDENCE = 0.6
@@ -62,6 +71,10 @@ class Outcome:
     report: Any = None
     authored: bool = False    # Claude wrote this script for this very task
     where: str = ""           # the step that failed, for the save-back
+    #: The values this run used: a fix Claude writes after a takeover says
+    #: THIS run's city, which must become {destination} again - and this
+    #: run's city is not the script's saved default.
+    args: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -127,6 +140,7 @@ def listed_rows(lib) -> list[dict]:
 
     for s in scripts.values():
         walk(s.steps)
+    from script.schema import describe_params
     rows = []
     for name, s in sorted(scripts.items()):
         listed = s.extra.get("listed")
@@ -134,12 +148,54 @@ def listed_rows(lib) -> list[dict]:
             listed = name not in called
         if not listed:
             continue
+        help_ = dict(getattr(s, "param_help", {}) or {})
         rows.append({"id": name, "name": name,
                      "description": s.description or "",
                      "tags": list(s.extra.get("tags") or [])
                      + [name.split("/")[0]],
-                     "params": dict(s.params), "trust": s.trust.value})
+                     "params": dict(s.params), "param_help": help_,
+                     # What can change, in words - shown to whichever
+                     # decider ranks the scripts, so "Fethiye to Ankara"
+                     # reaches a script learned for Ankara to Fethiye.
+                     "slots": describe_params(s),
+                     # The lexical prefilter reads these too: a task that
+                     # names a city or a date still has to reach a script
+                     # whose description says "from one city to another".
+                     "intents": [v for v in help_.values() if v],
+                     "trust": s.trust.value})
     return rows
+
+
+def _row_line(i: int, r: dict) -> str:
+    """One candidate as a decider sees it: name, what it does, what can
+    change."""
+    line = f"{i}: {r['name']} — {(r.get('description') or '')[:140]}"
+    if r.get("slots"):
+        line += f" [can change: {r['slots']}]"
+    return line
+
+
+#: How a decider is told that a saved script with other values is the same
+#: script. Shared by the Claude recogniser and Jev's second opinion.
+SAME_SCRIPT_RULE = (
+    "A script counts when it does this KIND of task and everything that "
+    "differs between the task and the script is one of the script's "
+    "changeable parts (listed after 'can change:' - a city, a date, a "
+    "product, a text). Fethiye to Ankara is the same script as Ankara to "
+    "Fethiye. A script for a different kind of task, or one that does only "
+    "part of this one, does not count.")
+
+
+def _args_line(script, args: dict) -> str:
+    """'origin=Fethiye (was Ankara), date=29 September 2026' - this run's
+    values against the saved defaults, so the person sees the saved task
+    being reused with their new values rather than done from scratch."""
+    bits = []
+    for k, v in args.items():
+        saved = (script.params.get(k, "") if script is not None else "")
+        bits.append(f"{k}={v}" + (f" (was {saved})" if saved and saved != v
+                                  else ""))
+    return ", ".join(bits)
 
 
 class ScriptEngine:
@@ -230,8 +286,8 @@ class ScriptEngine:
         ans = getattr(verdict, "answer", None)
         tasklog.model("jev", "decide: which script",
                       json.dumps({"task": task, "scripts": [
-                          f"{i}: {c['name']} — {c['description'][:120]}"
-                          for i, c in enumerate(cands)]}, ensure_ascii=False),
+                          _row_line(i, c) for i, c in enumerate(cands)]},
+                                 ensure_ascii=False),
                       json.dumps({"chose": (cands[idx]["name"]
                                             if idx is not None else None),
                                   "why": verdict.why,
@@ -274,12 +330,12 @@ class ScriptEngine:
                 continue
         if not top:
             return None
-        opts = {str(i): f"{r['name']} — {r['description'][:140]}"
+        opts = {str(i): _row_line(i, r).split(": ", 1)[1]
                 for i, r in enumerate(top)}
         opts["none"] = "none of these does this task"
         key = self._claude_choose(
-            f"Which saved automation script does THIS task: {task!r}? Only "
-            f"a script that does this very task counts.", "", opts)
+            f"Which saved automation script does THIS task: {task!r}? "
+            + SAME_SCRIPT_RULE, "", opts)
         if key in ("", "none"):
             return None
         try:
@@ -299,6 +355,9 @@ class ScriptEngine:
         needed = {k: v for k, v in script.params.items()}
         if not needed:
             return {}
+        help_ = dict(getattr(script, "param_help", {}) or {})
+        spec = {k: {"default": v, "meaning": help_.get(k, "")}
+                for k, v in needed.items()}
         # Asked even when every parameter has a default: a script Claude
         # wrote for "type 'merhaba dünya'" keeps that text as the default,
         # and "type 'test iki'" must not quietly type the old one.
@@ -306,17 +365,21 @@ class ScriptEngine:
             "Fill the parameters of a saved automation script from a task.\n"
             f"TASK: {task}\n"
             f"SCRIPT: {script.name} — {script.description}\n"
-            f"PARAMETERS (name: default, empty = required): "
-            f"{json.dumps(needed, ensure_ascii=False)}\n"
+            "PARAMETERS (name -> its default and what the value means; an "
+            "empty default = required): "
+            f"{json.dumps(spec, ensure_ascii=False)}\n"
             "Reply with ONE JSON object mapping each parameter name to its "
-            "value from the task, and nothing else. Use the default when the "
-            "task does not say. Use null for a required one the task does not "
-            "give. A value is the THING the parameter names (a song, a "
-            "product, a message) - never a command word of the task itself "
-            "(open, play, start, aç, çal, başlat): 'spotify aç' gives no "
-            "query, so query is null. A parameter a script repeats over "
-            "(items, products, names) takes ALL of them as one comma-separated "
-            "string: 'süt, ekmek ve peynir al' -> \"süt, ekmek, peynir\".")
+            "value from the task, and nothing else. The task's own value "
+            "always wins over the default - the defaults are last time's "
+            "values, and a trip back is the origin and destination "
+            "exchanged. Use the default only when the task does not say. Use "
+            "null for a required one the task does not give. A value is the "
+            "THING the parameter names (a song, a product, a message) - never "
+            "a command word of the task itself (open, play, start, aç, çal, "
+            "başlat): 'spotify aç' gives no query, so query is null. A "
+            "parameter a script repeats over (items, products, names) takes "
+            "ALL of them as one comma-separated string: 'süt, ekmek ve peynir "
+            "al' -> \"süt, ekmek, peynir\".")
         try:
             from . import quick
             from .authoring import _first_object
@@ -578,21 +641,25 @@ class ScriptEngine:
     def _decider_model(self) -> str:
         return self.settings.get("decider_model") or "claude-opus-5-5"
 
+    def _effort(self) -> str:
+        """Reasoning effort for every Claude CLI call this engine makes
+        (observe/rescue rounds, the Claude decider). "" = CLI default."""
+        return str(self.settings.get("effort") or "")
+
     def _claude_recognise(self, task: str, rows: list[dict]
                           ) -> tuple[str | None, str]:
         from .authoring import _claude, _first_object
-        opts = "\n".join(f"{i}: {r['name']} — {r['description'][:140]}"
-                         for i, r in enumerate(rows))
+        opts = "\n".join(_row_line(i, r) for i, r in enumerate(rows))
         t0 = time.time()
         try:
             text = _claude(
-                "Which saved automation script does this task ask for? Only a "
-                "script that does THIS task counts; a similar-looking one does "
-                "not.\nTASK: " + task + "\nSCRIPTS:\n" + opts
+                "Which saved automation script does this task ask for? "
+                + SAME_SCRIPT_RULE
+                + "\nTASK: " + task + "\nSCRIPTS:\n" + opts
                 + '\nReply with only {"choice": <number>} or '
                   '{"choice": "none"}.',
                 self._decider_model(), 120, self.provider_env,
-                kind="decide")
+                kind="decide", effort=self._effort())
         except Exception as e:
             return None, f"Claude could not decide ({e})"
         ms = int((time.time() - t0) * 1000)
@@ -630,7 +697,7 @@ class ScriptEngine:
                    + '\nReply with only {"choice": "<key>"}.')
             if model:                     # the decider: a model you chose
                 text = _claude(ask, model, 120, self.provider_env,
-                               kind="decide")
+                               kind="decide", effort=self._effort())
             else:                         # a tie-break: the fast path
                 from . import quick
                 text, _how = quick.complete(ask, self.settings,
@@ -708,7 +775,7 @@ class ScriptEngine:
                                           if self.settings.get("planning_engine") == "codex" else m.strip()),
                     stuck_dir=paths.data("workspace", "stuck",
                                          ".keep").parent,
-                    env=self.provider_env)
+                    env=self.provider_env, effort=self._effort())
             if helper is not None:
                 from . import ledger as _ledger
                 helper.on_cost = lambda s, c: _ledger.record(
@@ -875,7 +942,8 @@ class ScriptEngine:
                 # not have the agent save a second copy of it as <name>-2.
                 return Outcome("claude", why=why, script=name)
         if args:
-            self.say("system", f"Parameters: {args}")
+            self.say("system", "Parameters: "
+                     + _args_line(lib.local().get(name), args))
 
         t0 = time.time()
         runner = self.execute(name, args, task, skip=skip, run_id=run_id)
@@ -890,14 +958,29 @@ class ScriptEngine:
         if rep.ok and not getattr(runner, "hung", False):
             self._finish_checkpoint("done")
             self._status("done", detail=f"{secs:.0f}s")
+            # A rescue had to finish a step: what it did goes into the
+            # script now, so the next run is the fixed version and needs
+            # no rescue.
+            folded = self._fold_fixes(lib, rep, args)
             learned = lib.local().get(name)
+            # Every step passing is not the task done: a page that remembers
+            # the last search passes "results shown" for the OLD trip. So the
+            # values this run was asked for must be on the final screen.
+            unseen = self._unseen_values(runner, args)
+            if unseen:
+                self.say("system", "Finished, but these values were not on "
+                                   "the final screen: "
+                         + ", ".join(f"{k}={v}" for k, v in unseen)
+                         + " — the page may show a different trip or item "
+                           "than asked. Check it before trusting this script; "
+                           "it is not marked verified.")
             # Verified = it replayed on its own. A run an Opus rescue had to
             # finish proves the task can be done, not that the script can.
             # An observe/assist step's rounds are the script's own work and
             # do not count (see _rescues).
-            first_ok = (learned is not None and learned.extra.get("learned_at")
-                        and not learned.extra.get("verified")
-                        and not self._rescues)
+            first_ok = (learned is not None
+                        and learned.extra.get("verified") is False
+                        and not self._rescues and not folded and not unseen)
             if authored or first_ok:
                 from . import authoring
                 authoring.mark(lib, name, verified=True)
@@ -922,6 +1005,7 @@ class ScriptEngine:
         from .authoring import failed_where
         return Outcome("claude", why="script stuck", script=name, report=rep,
                        authored=authored, where=failed_where(rep),
+                       args=dict(args or {}),
                        prompt=takeover_prompt(task, lib, name, args, rep,
                                               shot))
 
@@ -931,6 +1015,65 @@ class ScriptEngine:
                 self.checkpoint.finish(status)
             except Exception:
                 pass
+
+    #: A parameter value that is a plain name - letters only, one to three
+    #: words ("Konya", "Kütahya", "la serenissima") - is expected to be
+    #: visible when the task is done; a date or a time window is written
+    #: differently by every site and is not checked.
+    _NAME_LIKE = re.compile(r"^[^\W\d_]{3,}(?: [^\W\d_]{2,}){0,2}$")
+
+    def _unseen_values(self, runner, args: dict | None) -> list[tuple[str, str]]:
+        """The run's name-like parameter values that are NOT on the final
+        screen of the driven window. [] when nothing can be checked (no
+        runner or watcher, no such values, the window gone)."""
+        watcher = getattr(runner, "watcher", None)
+        probe = {k: str(v).strip() for k, v in (args or {}).items()
+                 if self._NAME_LIKE.match(str(v).strip())}
+        if watcher is None or not probe:
+            return []
+        try:
+            import tools_sdk
+            worker = getattr(tools_sdk, "_worker", None)
+            if worker is None:                      # tests: no tool thread
+                scene = watcher.scene(force=True)
+            else:                                   # UIA has thread affinity
+                box, done = worker.call(lambda: watcher.scene(force=True))
+                if not done.wait(15):
+                    return []
+                kind, scene = box[0]
+                if kind != "ok":
+                    return []
+            words = []
+            for e in scene.elements:
+                words.append(getattr(e, "name", "") or "")
+                words.append(getattr(e, "value", "") or "")
+            text = _fold(" ".join(words))
+        except Exception:
+            return []
+        return [(k, v) for k, v in probe.items() if _fold(v) not in text]
+
+    def _fold_fixes(self, lib, rep, args: dict | None = None) -> int:
+        """Write what this run's rescues did into the script. How many
+        steps were replaced; the person is told either way."""
+        fixes = list(getattr(rep, "fixes", None) or [])
+        if not fixes:
+            return 0
+        from . import authoring
+        try:
+            n, notes = authoring.fold_fixes(lib, fixes, values=args)
+        except Exception as e:
+            self.say("system", f"(the rescue's steps could not be saved into "
+                               f"the script: {type(e).__name__}: {e})")
+            return 0
+        if n:
+            self.say("system", f"Saved what the rescue did into the script "
+                               f"({'; '.join(notes)}) — next time it should "
+                               f"need no rescue. Marked unverified until it "
+                               f"replays cleanly; see the Scripts tab.")
+        else:
+            self.say("system", f"The rescue's steps could not be saved into "
+                               f"the script ({'; '.join(notes)}).")
+        return n
 
     def _unlist(self, lib, name: str, why: str) -> None:
         from . import authoring
@@ -945,7 +1088,8 @@ class ScriptEngine:
         lib = bridge.library()
         patch = authoring.extract_patch(result_text) if ok else None
         if patch:
-            done, msg = authoring.apply_patch(lib, patch, outcome.where)
+            done, msg = authoring.apply_patch(lib, patch, outcome.where,
+                                              values=outcome.args)
             if done:
                 self.say("system", f"Saved Claude's fix into {msg}. Review it "
                                    f"in the Scripts tab.")

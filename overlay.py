@@ -14,6 +14,7 @@ import ctypes.wintypes
 import queue
 import threading
 import tkinter as tk
+import tkinter.font as tkfont
 
 
 class DesktopOverlay:
@@ -31,7 +32,13 @@ class DesktopOverlay:
     ]
     FADE_INTERVAL_MS = 450
     MAX_ACTIONS = 6
+    #: Fallbacks only. The real positions come from the fonts' measured
+    #: line heights (see _layout): Tk scales a 13-point font with the
+    #: display's DPI, so at 200% the name was twice as tall as these fixed
+    #: pixel offsets and the hint and the action lines drew over it.
     ACTIONS_Y_START = 42       # y offset where actions begin (below name + hint)
+    ACTION_STEP = 18
+    BG_WIDTH = 500
 
     def __init__(self):
         self._thread = None
@@ -48,6 +55,11 @@ class DesktopOverlay:
         self._screen_w = 0
         self._screen_h = 0
         self._hwnd = None
+        # Measured on the Tk thread once the fonts exist (see _layout).
+        self._hint_y = self.BORDER_WIDTH + 24
+        self._actions_y = self.ACTIONS_Y_START
+        self._action_step = self.ACTION_STEP
+        self._bg_w = self.BG_WIDTH
 
     # ------------------------------------------------------------------
     # Public API (thread-safe — can be called from any thread)
@@ -118,6 +130,7 @@ class DesktopOverlay:
         self._canvas.pack()
 
         bw = self.BORDER_WIDTH
+        self._layout()
         # Red border — 4 filled rectangles
         self._canvas.create_rectangle(0, 0, w, bw, fill=self.RED, outline='')
         self._canvas.create_rectangle(0, h - bw, w, h, fill=self.RED, outline='')
@@ -126,7 +139,7 @@ class DesktopOverlay:
 
         # Dark background strip behind text
         self._bg_rect_id = self._canvas.create_rectangle(
-            bw, bw, 500, bw + self.ACTIONS_Y_START, fill=self.DARK_BG, outline=''
+            bw, bw, self._bg_w, bw + self._actions_y, fill=self.DARK_BG, outline=''
         )
 
         # Owner name with shadow for readability
@@ -143,8 +156,9 @@ class DesktopOverlay:
             fill=self.RED, font=self.FONT_NAME, anchor='nw'
         )
 
-        # Hint: "ESC+ESC to release"
-        hx, hy = bw + 8, bw + 24
+        # Hint: "ESC+ESC to release" - under the name, however tall the
+        # name's font came out at this display's scaling.
+        hx, hy = bw + 8, self._hint_y
         hint_text = "ESC+ESC to release"
         self._hint_shadow_ids = []
         for dx, dy in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
@@ -166,6 +180,27 @@ class DesktopOverlay:
         self._ready.set()
         self._poll_queue()
         self._root.mainloop()
+
+    def _layout(self):
+        """Place the lines by the fonts' real heights, not by fixed pixels.
+
+        Tk sizes a point font by the display's DPI: 13 pt is 17 px at 100%
+        and 35 px at 200%, while a fixed `y = 24` for the hint and `42` for
+        the first action stay where they are - so on a scaled display the
+        three lines were drawn on top of each other. Measured once, here,
+        on the Tk thread; the fallbacks above stand if measuring fails."""
+        try:
+            bw = self.BORDER_WIDTH
+            name_h = tkfont.Font(root=self._root, font=self.FONT_NAME).metrics("linespace")
+            hint_h = tkfont.Font(root=self._root, font=self.FONT_HINT).metrics("linespace")
+            action_h = tkfont.Font(root=self._root, font=self.FONT_ACTION).metrics("linespace")
+            scale = max(1.0, self._root.winfo_fpixels('1i') / 96.0)
+            self._hint_y = bw + 5 + name_h + 2
+            self._actions_y = 5 + name_h + 2 + hint_h + 6          # relative to bw, like ACTIONS_Y_START
+            self._action_step = action_h + 2
+            self._bg_w = int(self.BG_WIDTH * scale)
+        except Exception:
+            pass
 
     def _make_click_through(self):
         """Set Win32 extended styles so the window never steals focus or captures input."""
@@ -226,7 +261,7 @@ class DesktopOverlay:
             return
 
         bw = self.BORDER_WIDTH
-        y = bw + self.ACTIONS_Y_START + len(self._actions) * 18
+        y = bw + self._actions_y + len(self._actions) * self._action_step
 
         # Shadows for readability
         shadow_ids = []
@@ -244,8 +279,8 @@ class DesktopOverlay:
         self._actions.append((text_id, shadow_ids))
 
         # Expand background strip
-        total_h = bw + self.ACTIONS_Y_START + len(self._actions) * 18 + 5
-        self._canvas.coords(self._bg_rect_id, bw, bw, 500, total_h)
+        total_h = bw + self._actions_y + len(self._actions) * self._action_step + 5
+        self._canvas.coords(self._bg_rect_id, bw, bw, self._bg_w, total_h)
         self._raise_text_items()
 
         # Start fading
@@ -304,7 +339,7 @@ class DesktopOverlay:
         bw = self.BORDER_WIDTH
         offsets = [(-1, 0), (1, 0), (0, -1), (0, 1)]
         for i, (text_id, shadow_ids) in enumerate(self._actions):
-            y = bw + self.ACTIONS_Y_START + i * 18
+            y = bw + self._actions_y + i * self._action_step
             try:
                 self._canvas.coords(text_id, bw + 8, y)
                 for j, (dx, dy) in enumerate(offsets):
@@ -312,10 +347,10 @@ class DesktopOverlay:
                         self._canvas.coords(shadow_ids[j], bw + 8 + dx, y + dy)
             except tk.TclError:
                 pass
-        total_h = bw + self.ACTIONS_Y_START + len(self._actions) * 18 + 5
+        total_h = bw + self._actions_y + len(self._actions) * self._action_step + 5
         try:
             self._canvas.coords(
-                self._bg_rect_id, bw, bw, 500, max(total_h, bw + self.ACTIONS_Y_START)
+                self._bg_rect_id, bw, bw, self._bg_w, max(total_h, bw + self._actions_y)
             )
             self._raise_text_items()
         except tk.TclError:

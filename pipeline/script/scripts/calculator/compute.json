@@ -5,6 +5,9 @@
   "params": {
     "expression": "12+30"
   },
+  "param_help": {
+    "expression": "the sum to work out, like 12+30"
+  },
   "trust": "draft",
   "listed": true,
   "tags": [

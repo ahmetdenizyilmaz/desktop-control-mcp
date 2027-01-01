@@ -8,6 +8,12 @@
     "button": "English (US)",
     "shows": "Français"
   },
+  "param_help": {
+    "url": "the MDN page to open",
+    "title": "a word from its window title",
+    "button": "the language button's label as shown on the page",
+    "shows": "a language name that appears once the list is open"
+  },
   "trust": "draft",
   "listed": true,
   "tags": [

@@ -532,6 +532,10 @@ def to_json(script: Script) -> dict:
         out["description"] = script.description
     if script.params:
         out["params"] = dict(script.params)
+        helped = {k: script.param_help[k] for k in script.params
+                  if script.param_help.get(k)}
+        if helped:
+            out["param_help"] = helped
     out["trust"] = script.trust.value
     for k, v in (script.extra or {}).items():
         if k not in out and k != "steps":

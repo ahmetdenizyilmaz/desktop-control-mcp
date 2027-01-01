@@ -3,6 +3,10 @@
   "version": 1,
   "description": "Put a URL in the address bar of the browser that is already in front, and go. The one shortcut every web script starts with.",
   "params": {"url": "", "title": ""},
+  "param_help": {
+    "url": "the address to open",
+    "title": "a word from the page's window title, waited for"
+  },
   "trust": "trusted",
   "steps": [
     {

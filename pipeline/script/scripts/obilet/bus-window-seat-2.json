@@ -8,6 +8,12 @@
     "date": "29 September 2026",
     "night_window": "between 20:00 and 05:00"
   },
+  "param_help": {
+    "origin": "departure city (Nereden)",
+    "destination": "arrival city (Nereye)",
+    "date": "travel date, like 29 September 2026",
+    "night_window": "the departure time window to accept"
+  },
   "trust": "draft",
   "listed": false,
   "tags": [

@@ -353,6 +353,26 @@ language — no expressions, no arithmetic, no indexing. `{count + 1}` is
 not supported and will not be: the moment a script needs arithmetic, JSON
 is the wrong host and the work belongs in a model turn.
 
+**Say what each parameter is.** `params` holds the defaults (last time's
+values); `param_help` says what the value *means*:
+
+```json
+"params":      {"origin": "Ankara", "destination": "Fethiye", "date": "29 September 2026"},
+"param_help":  {"origin": "departure city", "destination": "arrival city",
+                "date": "travel date, like 29 September 2026"}
+```
+
+That line is what makes a saved task reusable instead of redone: the
+decider that matches a request to a script is shown it as *can change:
+origin (departure city), …*, so "Fethiye to Ankara" is recognised as the
+script learned for Ankara to Fethiye, and the person sees in the Scripts
+tab what they may ask differently. A script learned from a run is refused
+until every parameter has one — and until no parameter's value is written
+out in a step (`"goal": "… Fethiye …"` does Fethiye whatever the next task
+asks; it must say `{destination}`). A rescue that got a stuck step past
+the post is written into the script afterwards, with this run's values
+turned back into `{params}`, so the next run is the fixed version.
+
 **A function is just a script, and calling one is a step.** There is no
 separate concept, which also means the library of scripts you keep in a
 folder or a repo *is* the function library:

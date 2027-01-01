@@ -3,6 +3,9 @@
   "version": 1,
   "description": "Search Migros for one term by URL. One navigation instead of click-select-type-enter, and it cannot land on the wrong page.",
   "params": {"product": ""},
+  "param_help": {
+    "product": "the search term"
+  },
   "trust": "draft",
   "steps": [
     {"do": "call", "script": "browser/goto",

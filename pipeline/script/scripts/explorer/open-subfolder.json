@@ -7,6 +7,11 @@
     "path_title": "Web",
     "folder": "Wallpaper"
   },
+  "param_help": {
+    "path": "the folder to open, as a full path",
+    "path_title": "that folder's name as Explorer shows it in the title",
+    "folder": "the subfolder inside it to double-click"
+  },
   "trust": "draft",
   "listed": true,
   "tags": [

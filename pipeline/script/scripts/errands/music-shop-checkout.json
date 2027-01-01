@@ -3,6 +3,9 @@
   "version": 1,
   "description": "Planned by Opus as ONE script: play La Serenissima, fill the Migros basket (Jev picks each product), send the exact list to 'Message yourself', wait for the person's 'buy', check out (delivery 19:00+, saved card), and relay the bank's SMS code. 'cancel' in the chat ends it 3 s later.",
   "params": {"code": ""},
+  "param_help": {
+    "code": "the one-time code from the SMS, if one is sent"
+  },
   "trust": "draft",
   "steps": [
     {"do": "call", "script": "media/spotify-search-play", "with": {"query": "la serenissima"}},

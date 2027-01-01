@@ -192,9 +192,11 @@ class LockManager:
         self._locked = False
         self._overlay.hide()
 
-    def ensure_locked(self, mcp_ctx=None) -> tuple:
+    def ensure_locked(self, mcp_ctx=None, owner: str = "") -> tuple:
         """Auto-acquire if not locked, renew if we hold it.
 
+        `owner` is the name shown on the overlay ("Operator: Claude Opus
+        5.5"); without it the lock manager guesses from the parent process.
         Returns (ok: bool, message: str).
         This NEVER returns a BLOCKED error for the calling process itself.
         """
@@ -215,11 +217,17 @@ class LockManager:
 
                 lock_pid = lock_data.get('pid', 0)
 
-                # If WE hold the lock, just renew
+                # If WE hold the lock, just renew - and make sure the
+                # overlay is up under the current name: a second task in
+                # the same process arrives here, not in acquire().
                 if lock_pid == os.getpid():
+                    if owner:
+                        lock_data['owner'] = owner
                     lock_data['expires_at'] = now + LOCK_DURATION
                     self._write_lock(lock_data)
                     self._locked = True
+                    self._overlay.start(lock_data.get('owner') or owner
+                                        or self._detect_identity(mcp_ctx))
                     return True, "OK"
 
                 # If another process holds a live, non-expired lock, block
@@ -230,7 +238,7 @@ class LockManager:
                     # Expired or dead — fall through to acquire
 
         # No valid lock exists — acquire
-        return self.acquire(mcp_ctx=mcp_ctx)
+        return self.acquire(user_name=owner, mcp_ctx=mcp_ctx)
 
     def get_status(self) -> dict:
         """Return current lock status."""
