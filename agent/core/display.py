@@ -290,11 +290,9 @@ def lit_fraction(img) -> float:
     mouse cursor into its own screenshot, and those ~90 pixels are enough to
     push std over a naive threshold on an otherwise black frame.
     """
-    import numpy as np
-    a = np.asarray(img)
-    if a.ndim == 3:
-        a = a.mean(axis=2)
-    return float((a > 10).mean())
+    # Pillow alone: a host that ships this engine need not carry numpy for it.
+    counts = img.convert("L").histogram()
+    return sum(counts[11:]) / max(sum(counts), 1)
 
 
 def assert_usable(attempts: int = 5, settle_s: float = 2.0) -> None:

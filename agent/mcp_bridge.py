@@ -123,6 +123,22 @@ def _release() -> str:
     return "Control released."
 
 
+def _user_answered(window: str) -> str:
+    """Carry on after an interaction the host asked for. ESC+ESC still counts."""
+    if _arbiter is None:
+        return "Not in control."
+    if _arbiter.aborted:
+        return "STOP: the user pressed ESC+ESC. Abandon the task and report."
+    from core import actuator, locator
+    h = locator.find_window(title_contains=window) if window else 0
+    # Before the window moves: the answer itself was typing and a click.
+    _arbiter.rebaseline(0.2)
+    if h:
+        actuator.focus_window(h)
+        _arbiter.rebaseline(0.0)
+    return "Ready."
+
+
 _JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean",
                list: "array", dict: "object"}
 
@@ -189,6 +205,8 @@ async def _call_tool(name: str, arguments: dict | None):
                      f"time with ESC+ESC.")
     if name == "release_control":
         return _text(_release())
+    if name == "user_answered" and _LIGHT:             # for the host, so not listed
+        return _text(_user_answered(str(args.get("window") or "")))
     t = _TOOLS.get(name)
     if t is None:
         return _text(f"Unknown tool {name!r}.")

@@ -303,6 +303,7 @@ class Arbiter:
         time.sleep(settle_s)                       # let the click and focus land
         self._activity.last_intent = 0.0
         self._activity.last_physical = 0.0
+        self._activity.intent_count = 0
         self._baseline_window = user32.GetForegroundWindow()
         self.state.interference = Interference()
         if self.state.control in (Control.PAUSED, Control.YIELDED):

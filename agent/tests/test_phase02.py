@@ -203,6 +203,25 @@ def test_motion_vs_intent():
         check("arbiter available for motion test", False, arb.state.detail)
 
 
+def test_hand_still_on_the_mouse():
+    """After an answer the hand rests on the mouse while the agent brings its
+    window back: movement plus a focus change, and still not a takeover."""
+    print("\n5b. going back to work after an answer")
+    from core.input_monitor import InputEvent
+    arb = Arbiter(owner="AskTest", use_overlay=False)     # not started: no hook, no lock
+    event = lambda action: arb._activity(InputEvent(kind="mouse", action=action, physical=True, t=time.time()))
+    event("left_down")
+    arb.rebaseline(0.0)
+    event("move")
+    arb._baseline_window = 0xDEAD                         # the agent focused its window
+    check("moving the mouse after an answer is no takeover",
+          arb.check(settle=False).control is Control.DRIVING, arb.state.detail)
+    event("left_down")
+    arb._baseline_window = 0xDEAD
+    check("a new click in another window still is",
+          arb.check(settle=False).control is not Control.DRIVING, arb.state.detail)
+
+
 def test_invited_interaction():
     """Answering a question we asked must not read as a takeover.
 
@@ -344,6 +363,7 @@ def main() -> int:
     test_arbiter_lifecycle()
     test_mutual_exclusion()
     test_motion_vs_intent()
+    test_hand_still_on_the_mouse()
     test_invited_interaction()
     test_event_loop_stays_free()
     test_display_guard()

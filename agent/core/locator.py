@@ -781,7 +781,6 @@ def _ocr_window(hwnd: int, scale: float = 1.0
     at roughly scale^2 the time, so it is a deliberate opt-in rather than the
     default.
     """
-    import numpy as np
     from PIL import Image
     import mss
 
@@ -818,7 +817,11 @@ def _ocr_window(hwnd: int, scale: float = 1.0
     _root = str(_Path(__file__).resolve().parents[2])
     if _root not in _sys.path:
         _sys.path.append(_root)   # append: repo root must not shadow agent/
-    import ui_parser
+    try:
+        import numpy as np
+        import ui_parser
+    except ImportError:
+        return []                 # a small install: Windows' reader is all there is
 
     if ui_parser._models.get("easyocr") is None:
         ui_parser.load_models()

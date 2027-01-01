@@ -311,9 +311,8 @@ def lit_fraction(image) -> float:
     cursor into itself, and those ~90 bright pixels push std over a naive
     threshold on a frame that is otherwise entirely black.
     """
-    import numpy as np
-    a = np.asarray(image.convert("L"), dtype="uint8")
-    return float((a > 10).mean())
+    counts = image.convert("L").histogram()
+    return sum(counts[11:]) / max(sum(counts), 1)
 
 
 def fingerprint(image) -> str:
@@ -323,9 +322,8 @@ def fingerprint(image) -> str:
     levels so that antialiasing, a caret and a one-pixel scroll all hash the
     same, while a new dialog does not.
     """
-    import numpy as np
     small = image.convert("L").resize((FINGERPRINT_SIDE, FINGERPRINT_SIDE))
-    a = (np.asarray(small, dtype="uint8") // (256 // FINGERPRINT_LEVELS)).tobytes()
+    a = small.point([v // (256 // FINGERPRINT_LEVELS) for v in range(256)]).tobytes()
     return hashlib.blake2b(a, digest_size=8).hexdigest()
 
 
