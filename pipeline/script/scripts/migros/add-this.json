@@ -7,6 +7,11 @@
     "goal": "",
     "reject": ""
   },
+  "param_help": {
+    "product": "the search term",
+    "goal": "what the right result looks like",
+    "reject": "what to avoid"
+  },
   "trust": "draft",
   "steps": [
     {

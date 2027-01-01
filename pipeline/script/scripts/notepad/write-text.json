@@ -5,6 +5,9 @@
   "params": {
     "text": "merhaba dünya"
   },
+  "param_help": {
+    "text": "the text to type"
+  },
   "trust": "draft",
   "listed": true,
   "tags": [

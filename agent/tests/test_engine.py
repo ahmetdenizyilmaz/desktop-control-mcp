@@ -136,6 +136,44 @@ check("no Jev key: a pick step is decided by Claude, not refused",
 eng = engine.ScriptEngine({"decider": "claude"}, say, client=FakeClient())
 check("decider set to Claude stays Claude", eng._decider() == "claude")
 
+# a saved script with OTHER values is the same script: every decider is
+# told what can change, and the filler is told what each value means
+from core import authoring as _au                            # noqa: E402
+_cap: dict = {}
+_real_claude = _au._claude
+_au._claude = lambda prompt, model, timeout, env, **kw: (
+    _cap.update(p=prompt) or '{"choice": "none"}')
+eng.recognise("Fethiye'den Ankara'ya gece otobüsü, cam kenarı")
+_au._claude = _real_claude
+check("Claude the recogniser sees what each script lets the person change",
+      "obilet/continue-night-window-seat" in _cap.get("p", "")
+      and "[can change: origin (departure city (Nereden)), destination" in _cap["p"]
+      and "Fethiye to Ankara is the same script as Ankara to Fethiye" in _cap["p"],
+      _cap.get("p", "")[:200])
+_rows = engine.listed_rows(lib)
+_ob = next(r for r in _rows if r["name"] == "obilet/continue-night-window-seat")
+check("the Jev rows carry the same, and the lexical prefilter reads the meanings",
+      _ob["slots"].startswith("origin (departure city")
+      and "departure city (Nereden)" in _ob["intents"]
+      and fast.rerank.__doc__ is not None)
+from core import quick as _quick                             # noqa: E402
+_realq = _quick.complete
+_quick.complete = lambda prompt, settings, **kw: (
+    _cap.update(q=prompt) or ('{"origin": "Fethiye", "destination": "Ankara", '
+                              '"date": "1 November 2026", "night_window": '
+                              '"between 20:00 and 05:00"}', "fake"))
+_sc = lib.local()["obilet/continue-night-window-seat"]
+_got = engine.ScriptEngine({}, say, client=FakeClient()).fill_params(
+    _sc, "Fethiye to Ankara night bus on 1 November 2026")
+_quick.complete = _realq
+check("the parameter filler is told what each value means and that the "
+      "task's values win over the saved ones",
+      '"meaning": "departure city (Nereden)"' in _cap.get("q", "")
+      and "trip back" in _cap["q"]
+      and _got == {"origin": "Fethiye", "destination": "Ankara",
+                   "date": "1 November 2026",
+                   "night_window": "between 20:00 and 05:00"}, str(_got))
+
 eng = engine.ScriptEngine({}, say, client=FakeClient())
 fast.rerank = rerank_says("migros/weekly-shop")
 name, why = eng.recognise("do my weekly shop")
@@ -639,6 +677,189 @@ eb.save_back(engine.Outcome("claude", script="t/fixme",
 check("after a takeover, Claude's fix is folded into the script",
       bridge.library().local()["t/fixme"].version == 3
       and bridge.library().local()["t/fixme"].steps[0].seconds == 2)
+check("…and a patched script is unverified until it replays cleanly",
+      bridge.library().local()["t/fixme"].extra.get("verified") is False)
+
+# A run that needed a rescue and then WORKED: what the rescue did goes into
+# the script, with this run's values turned back into {params}.
+_parse = __import__("script.schema", fromlist=["parse"]).parse
+tlib.save(_parse({
+    "name": "t/trip", "description": "Bus from one city to another",
+    "params": {"origin": "Ankara", "destination": "Fethiye"},
+    "param_help": {"origin": "departure city", "destination": "arrival city"},
+    "verified": True, "learned_at": "2026-10-17 10:00",
+    "steps": [{"do": "wait", "seconds": 0},
+              {"do": "click", "target": {"text": "Nereye", "kind": "edit"}},
+              {"do": "wait", "seconds": 0}]}))
+fixed_rep = Report(script="t/trip")
+fixed_rep.outcomes.append(StepOutcome("t/trip.steps[1]", "click",
+                                      "rescued by opus: typed it", True, 1))
+fixed_rep.fixes.append({"where": "t/trip.steps[1]", "why": "typed it", "steps": [
+    {"do": "click", "target": {"text": "Nereye", "kind": "combobox"}},
+    {"do": "type", "value": "Fethiye", "then": "enter",
+     "expect": {"text": "Ankara - Fethiye", "area": "content"}}]})
+ef = engine.ScriptEngine({}, say, client=FakeClient())
+ef.recognise = lambda task: ("t/trip", "Jev chose it")
+ef.fill_params = lambda script, task, **kw: {"origin": "Ankara", "destination": "Fethiye"}
+ef.execute = lambda n, a, t="", **kw: FakeRunner(fixed_rep)
+said.clear()
+of = ef.handle("bus ankara to fethiye")
+trip = bridge.library(fresh=True).local()["t/trip"]
+check("the run is DONE and the rescue's steps replace the stuck step",
+      of.kind == "done" and trip.version == 2 and len(trip.steps) == 4
+      and trip.steps[1].target.kind == "combobox" and trip.steps[2].do == "type",
+      f"{of.kind} v{trip.version} {[s.do for s in trip.steps]}")
+check("…with this run's values turned back into {params}",
+      trip.steps[2].value == "{destination}"
+      and trip.steps[2].expect.text == "{origin} - {destination}",
+      f"{trip.steps[2].value!r} {trip.steps[2].expect.text!r}")
+check("…the script is marked fixed by the rescue, unverified, old version kept",
+      trip.extra.get("patched_by") == "rescue"
+      and trip.extra.get("verified") is False
+      and (bridge.scripts_root() / ".history" / "t__trip.v1.json").exists())
+check("…and the person is told what was saved and that it is unverified",
+      any(k == "system" and "Saved what the rescue did" in t
+          and "t/trip v2" in t and "unverified" in t for k, t in said),
+      str([t for k, t in said if "rescue" in t])[:300])
+# the next clean replay is what verifies it
+clean_rep = Report(script="t/trip")
+clean_rep.outcomes.append(StepOutcome("t/trip.steps[0]", "wait", "", True, 1))
+ef.execute = lambda n, a, t="", **kw: FakeRunner(clean_rep)
+said.clear()
+ef.handle("bus ankara to fethiye")
+check("a clean replay of the fixed version marks it verified",
+      bridge.library(fresh=True).local()["t/trip"].extra.get("verified") is True
+      and any("marked verified" in t for k, t in said), str(said[-2:])[:200])
+
+# a takeover fix says THIS run's city, not the saved default: it is the run's
+# values that become {params} again
+eg = engine.ScriptEngine({}, say, client=FakeClient())
+eg.save_back(engine.Outcome("claude", script="t/trip", where="t/trip.steps[0]",
+                            args={"origin": "Istanbul", "destination": "Izmir"}),
+             '```json\n{"script_patch": {"at": "t/trip.steps[0]", "steps": '
+             '[{"do": "type", "into": "Nereye", "value": "Izmir", '
+             '"expect": {"text": "Istanbul - Izmir", "area": "content"}}]}}\n```',
+             ok=True)
+trip3 = bridge.library(fresh=True).local()["t/trip"]
+check("a takeover fix written for the run's own values is generalised by "
+      "those values, not the saved defaults",
+      trip3.version == 3 and trip3.steps[0].value == "{destination}"
+      and trip3.steps[0].expect.text == "{origin} - {destination}",
+      f"v{trip3.version} {trip3.steps[0].value!r} {trip3.steps[0].expect.text!r}")
+check("…and a stuck run's outcome carries the values it ran with",
+      engine.Outcome("claude").args == {} and
+      "args" in engine.Outcome.__dataclass_fields__)
+
+# a fix that only holds for this run's screen is refused, not folded in
+_sp = authoring.run_specific([
+    {"do": "click", "target": {"text": "21", "area": "content"}},
+    {"do": "expect", "target": {"text": "21 Kasım", "area": "content"}},
+    {"do": "click", "target": "Paket seçmeden devam et (1 .100 TL)"},
+    {"do": "if", "present": {"text": "Aralık 2026"}, "then": [{"do": "key", "keys": "escape"}]},
+    {"do": "click", "target": {"text": "Otobüs Ara", "area": "content"}},
+    {"do": "type", "into": "Nereye", "value": "{destination}", "expect": {"text": "{origin} - {destination}"}}])
+check("run-specific selector texts are found: a bare number, a day+month, a price, a month+year - not names or {params}",
+      len(_sp) == 4 and 'steps[0].target "21"' in _sp and 'steps[1].target "21 Kasım"' in _sp
+      and any("TL" in s for s in _sp) and any("Aralık 2026" in s for s in _sp), str(_sp))
+_okp, _msgp = authoring.apply_patch(tlib, {"at": "t/trip.steps[0]", "steps": [
+    {"do": "click", "target": {"text": "21", "area": "content"}}]}, values={"origin": "Konya"})
+check("…and such a patch is refused, naming the step, the script untouched",
+      not _okp and "only holds for this run" in _msgp and '"21"' in _msgp
+      and bridge.library(fresh=True).local()["t/trip"].version == 3, _msgp[:160])
+_okc, _msgc = authoring.apply_patch(tlib, {"at": "t/trip.steps[0]", "steps": [
+    {"do": "type", "into": "Kod", "value": "482 913"}]}, values={"origin": "Konya"})
+check("…and so is one that types a code, without repeating the code",
+      not _okc and "a typed number" in _msgc and "482" not in _msgc
+      and authoring.run_specific([{"do": "type", "value": "{code}"},
+                                  {"do": "type", "value": "12+30"}]) == [], _msgc[:160])
+
+# every step passing is not the task done: the run's values must be on the
+# final screen, or the script is not marked verified and the person is told
+class _El:
+    def __init__(self, name, value=""):
+        self.name, self.value = name, value
+
+
+class _Scene:
+    def __init__(self, *names):
+        self.elements = [_El(n) for n in names]
+
+
+class _Watcher:
+    def __init__(self, scene):
+        self._s = scene
+
+    def scene(self, force=False):
+        return self._s
+
+
+class _RunnerW(FakeRunner):
+    def __init__(self, report, scene):
+        super().__init__(report)
+        self.watcher = _Watcher(scene)
+
+
+_real_worker = tools_sdk._worker
+tools_sdk._worker = None                     # no tool thread in the test
+bridge.library(fresh=True).save(_parse({"name": "t/seen", "description": "x", "verified": False, "learned_at": "2026-10-17",
+                  "params": {"origin": "Ankara", "destination": "Fethiye", "date": "29 September 2026"},
+                  "param_help": {"origin": "from", "destination": "to", "date": "when"},
+                  "steps": [{"do": "wait", "seconds": 0}]}))
+ok_seen = Report(script="t/seen")
+ok_seen.outcomes.append(StepOutcome("t/seen.steps[0]", "wait", "", True, 1))
+es = engine.ScriptEngine({}, say, client=FakeClient())
+es.recognise = lambda task: ("t/seen", "Jev chose it")
+es.fill_params = lambda script, task, **kw: {"origin": "Konya", "destination": "Kutahya", "date": "26 November 2026"}
+es.execute = lambda n, a, t="", **kw: _RunnerW(ok_seen, _Scene("Bursa Otogarı", "Edirne Otogarı", "21 Kasım Cumartesi", "Yolcu Bilgileri"))
+said.clear()
+o_seen = es.handle("konya to kutahya")
+check("a run whose final screen shows another trip is DONE but NOT verified, and the person is warned",
+      o_seen.kind == "done"
+      and bridge.library(fresh=True).local()["t/seen"].extra.get("verified") is False
+      and any("not on the final screen" in t and "origin=Konya" in t and "destination=Kutahya" in t
+              and "date=" not in t for k, t in said), str([t for k, t in said][-3:])[:300])
+es.execute = lambda n, a, t="", **kw: _RunnerW(ok_seen, _Scene("Konya Otogarı", "KÜTAHYA Otogarı", "26 Kasım Perşembe"))
+said.clear()
+es.handle("konya to kutahya")
+check("…and one whose final screen shows the asked-for places (any case, Turkish letters) is verified",
+      bridge.library(fresh=True).local()["t/seen"].extra.get("verified") is True
+      and not any("not on the final screen" in t for k, t in said), str(said[-2:])[:200])
+tools_sdk._worker = _real_worker
+
+# the effort setting reaches every CLI route
+from script.helper import OpusHelper                        # noqa: E402
+_hp = OpusHelper(model="haiku", effort="low", claude_path="claude.exe", stuck_dir=_TMP)
+_hp0 = OpusHelper(model="opus", claude_path="claude.exe", stuck_dir=_TMP)
+check("the rescue helper passes the effort to the CLI, and nothing when unset",
+      _hp._argv()[-2:] == ["--effort", "low"] and "--model" in _hp._argv()
+      and "--effort" not in _hp0._argv(), str(_hp._argv()))
+_capa: dict = {}
+
+
+class _FakeProc:
+    stdout = '{"result": "ok", "total_cost_usd": 0}'
+
+
+_real_run, _real_which = authoring.subprocess.run, authoring.shutil.which
+authoring.subprocess.run = lambda argv, **kw: (_capa.update(argv=argv) or _FakeProc())
+authoring.shutil.which = lambda name: "claude.exe"
+authoring._claude("hi", "opus", 10, None, effort="high")
+_hi = list(_capa["argv"])
+authoring._claude("hi", "opus", 10, None)
+_none = list(_capa["argv"])
+authoring.subprocess.run, authoring.shutil.which = _real_run, _real_which
+check("the decider/author CLI call carries the effort too, and omits it when unset",
+      _hi[-2:] == ["--effort", "high"] and "--effort" not in _none, f"{_hi} {_none}")
+check("the engine reads it from settings",
+      engine.ScriptEngine({"effort": "xhigh"}, say, client=FakeClient())._effort() == "xhigh"
+      and engine.ScriptEngine({}, say, client=FakeClient())._effort() == "")
+
+# the Parameters line shows what this run changed from the saved values
+check("the parameters line says which values differ from the saved ones",
+      engine._args_line(trip, {"origin": "Fethiye", "destination": "Ankara"})
+      == "origin=Fethiye (was Ankara), destination=Ankara (was Fethiye)"
+      and engine._args_line(trip, {"origin": "Ankara", "destination": "Fethiye"})
+      == "origin=Ankara, destination=Fethiye")
 
 # --------------------------------------------------------------------------
 print("\nRepeat task: the agent saves what worked, every name checked")
@@ -650,7 +871,8 @@ SEEN = ("Calculator — 80 controls\n  ButtonControl  One  id=num1Button\n"
         "7/7 steps in 6.4s\n  ok   1. click 'Equals' via uia_name_type (uia:invoke)\n"
         "  TextControl  Display is 42  id=CalculatorResults")
 learned = {"name": "calculator/add-two-numbers", "description": "Add two numbers",
-           "params": {"a": "12"}, "trust": "trusted", "steps": [
+           "params": {"a": "12"}, "param_help": {"a": "the second number"},
+           "trust": "trusted", "steps": [
                {"do": "open", "app": "calculator", "window": "Calculator"},
                {"do": "click", "target": {"text": "One", "kind": "button",
                                           "id": "num1Button"}},
@@ -670,6 +892,64 @@ check("…as an unverified draft that remembers its task and engine",
       and got.extra.get("authored_by") == "claude")
 check("{param} targets are not checked against the run (they change)",
       got is not None and got.params == {"a": "12"})
+check("…and the saved script says what each parameter is",
+      got is not None and got.param_help == {"a": "the second number"}
+      and "can change next time: a (the second number)" in msg, msg[:160])
+
+# What can change must be said, and must not also be written out in a step.
+nohelp = json.loads(json.dumps(learned))
+nohelp["name"] = "calculator/no-help"
+del nohelp["param_help"]
+nmH, msgH = authoring.learn_script(nohelp, "x", SEEN)
+check("a parameter without param_help is refused, asking for it",
+      nmH is None and "param_help" in msgH and "'a'" in msgH, msgH[:160])
+lit = json.loads(json.dumps(learned))
+lit["name"] = "calculator/literal-value"
+lit["params"] = {"a": "12", "key": "Plus"}
+lit["param_help"] = {"a": "the second number", "key": "the operator key"}
+# steps[2] clicks "Plus" written out, while key=Plus is a parameter
+nmL, msgL = authoring.learn_script(lit, "x", SEEN)
+check("a parameter's value written out in a step is refused, naming the "
+      "step and the {param} to use",
+      nmL is None and 'steps[2].target.text says "Plus" - use {key}' in msgL
+      and "calculator/literal-value" not in bridge.library(fresh=True).local(),
+      msgL[:220])
+lit["steps"][2]["target"] = {"text": "{key}", "match": "exact"}
+nmL2, msgL2 = authoring.learn_script(lit, "x", SEEN)
+check("…and is saved once the step says {key}", nmL2 == "calculator/literal-value",
+      msgL2[:120])
+check("hardcoded() finds a value in a goal, a window, a url and a near - "
+      "whole words, any case - and ignores ids",
+      authoring.hardcoded(bridge.library(fresh=True).local()["calculator/literal-value"]) == []
+      and sorted(authoring.hardcoded(__import__("script.schema", fromlist=["parse"]).parse({
+          "name": "x/y", "params": {"city": "Fethiye", "n": "12"},
+          "steps": [{"do": "observe", "goal": "go to FETHİYE".replace("İ", "I"),
+                     "expect": {"text": "x", "near": "Fethiye otogar"}, "rounds": 2},
+                    {"do": "open", "url": "https://a.b/fethiye", "window": "Fethiye"},
+                    {"do": "click", "target": {"id": "fethiye-12", "text": "in 2012"}}]}))) == [
+          'steps[0].expect.near says "Fethiye" - use {city}',
+          'steps[0].goal says "Fethiye" - use {city}',
+          'steps[1].url says "Fethiye" - use {city}',
+          'steps[1].window says "Fethiye" - use {city}'],
+      str(authoring.hardcoded(__import__("script.schema", fromlist=["parse"]).parse({
+          "name": "x/y", "params": {"city": "Fethiye", "n": "12"},
+          "steps": [{"do": "observe", "goal": "go to FETHIYE",
+                     "expect": {"text": "x", "near": "Fethiye otogar"}, "rounds": 2},
+                    {"do": "open", "url": "https://a.b/fethiye", "window": "Fethiye"},
+                    {"do": "click", "target": {"id": "fethiye-12", "text": "in 2012"}}]}))))
+g = authoring.generalise(
+    [{"do": "type", "into": "Nereye", "value": "Fethiye", "then": "enter",
+      "expect": {"text": "Ankara - Fethiye", "area": "content", "any": ["ANKARA"]}},
+     {"do": "click", "target": {"id": "fethiye", "text": "Fethiye Otogar"}},
+     {"do": "call", "script": "x/y", "with": {"city": "Fethiye"}}],
+    {"origin": "Ankara", "destination": "Fethiye", "ab": "ab"})
+check("a fix written for this run's values is generalised back to {params} "
+      "(whole words, any case, never an id)",
+      g[0]["value"] == "{destination}" and g[0]["into"] == "Nereye"
+      and g[0]["expect"]["text"] == "{origin} - {destination}"
+      and g[0]["expect"]["any"] == ["{origin}"]
+      and g[1]["target"] == {"id": "fethiye", "text": "{destination} Otogar"}
+      and g[2]["with"] == {"city": "{destination}"}, str(g))
 made_up = json.loads(json.dumps(learned))
 made_up["name"] = "paint/select-tool-x"
 made_up["steps"][1]["target"] = {"text": "Object Select", "kind": "button"}

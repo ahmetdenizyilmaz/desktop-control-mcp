@@ -62,8 +62,13 @@ class OpusHelper:
                  timeout: float = 150.0, log=print,
                  stuck_dir: "Path | str | None" = None,
                  env: dict | None = None,
-                 claude_path: str | None = None) -> None:
+                 claude_path: str | None = None,
+                 effort: str = "") -> None:
         self.model = model
+        #: Reasoning effort for the CLI call (low, medium, high, xhigh).
+        #: "" = whatever the CLI is set to - measured 2026-10-17: Opus then
+        #: ran at the person's xhigh setting, Haiku at medium.
+        self.effort = effort
         self.budget = budget
         self.timeout = timeout
         self.log = log
@@ -158,12 +163,19 @@ class OpusHelper:
                  f"- {str(plan.get('why', ''))[:120]}")
         return plan
 
+    def _argv(self) -> list[str]:
+        """The CLI command for one rescue call."""
+        argv = [self.claude, "-p", "--model", self.model,
+                "--output-format", "json", "--allowedTools", "Read",
+                "--add-dir", str(self.stuck)]
+        if self.effort:
+            argv += ["--effort", self.effort]
+        return argv
+
     def _cli(self, prompt: str, shot, t0: float) -> str | None:
         try:
             proc = subprocess.run(
-                [self.claude, "-p", "--model", self.model,
-                 "--output-format", "json", "--allowedTools", "Read",
-                 "--add-dir", str(self.stuck)],
+                self._argv(),
                 input=prompt, capture_output=True, text=True,
                 encoding="utf-8", timeout=self.timeout,
                 cwd=str(self.stuck.parent), creationflags=0x08000000,

@@ -5,6 +5,9 @@
   "params": {
     "query": ""
   },
+  "param_help": {
+    "query": "what to search for: a song, an artist or a playlist"
+  },
   "trust": "draft",
   "listed": true,
   "tags": [

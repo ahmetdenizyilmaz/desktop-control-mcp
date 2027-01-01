@@ -5,6 +5,9 @@
   "params": {
     "message": ""
   },
+  "param_help": {
+    "message": "the message to send"
+  },
   "trust": "draft",
   "steps": [
     {

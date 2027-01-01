@@ -3,6 +3,10 @@
   "version": 1,
   "description": "Open a fresh tab and go to a URL in it, leaving whatever was open alone.",
   "params": {"url": "", "title": ""},
+  "param_help": {
+    "url": "the address to open in the new tab",
+    "title": "a word from the page's window title, waited for"
+  },
   "trust": "trusted",
   "steps": [
     {"do": "key", "keys": "ctrl+t"},

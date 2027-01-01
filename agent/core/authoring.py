@@ -47,6 +47,7 @@ SCRIPT FORMAT - JSON data, never code. One object:
   "version": 1,
   "description": "<one sentence a person would say to ask for this>",
   "params": {"<name>": "<default, or empty = required>"},
+  "param_help": {"<name>": "<what the value is, in a few words: 'departure city', 'travel date'>"},
   "trust": "draft",
   "listed": true,
   "tags": ["<words someone might use to ask for it, any language>"],
@@ -94,6 +95,15 @@ SEL (selector) - never coordinates:
   "pick": {"goal":"what a good one looks like","reject":"what to avoid","on_unsure":"top"}.
 
 RULES
+- WHAT CAN CHANGE: anything the person named that could differ next time - a city, a date, a
+  product, a search term, a message, a number, a file, a name - is a param. Its value this time is
+  the default in "params", what it IS goes in "param_help" (every param needs one), and the steps
+  say {name} wherever the value appears: goals, expects, URLs, window titles included. A value
+  written out in a step is refused, because that step does this run's value whatever the next task
+  asks for. The steps must work for OTHER values too: a sum is typed from {expression}, not spelled
+  out as a fixed sequence of digit clicks; a city is typed from {origin}, not a fixed suggestion.
+  The description names the KIND of task ("from one city to another on a date"), not this run's
+  values.
 - For unfamiliar sites, write a high-level sequence of open/focus + observe stages.
   Do not invent the site's intermediate buttons, roles, or seat labels. The observe goal
   tells the helper the constraints and desired stopping point; it sees the real screen.
@@ -119,11 +129,12 @@ RULES
 
 
 def _claude(prompt: str, model: str, timeout: float, env: dict | None,
-            kind: str = "write", system: str = "") -> str:
+            kind: str = "write", system: str = "", effort: str = "") -> str:
     """One Claude call: straight to the API when Settings say so and a key
     is there (core/claude_api), otherwise the CLI. Its time and cost go on
     the task's ledger under `kind` (write, decide, details). `system` is
-    the part that stays the same between calls - cached on the API."""
+    the part that stays the same between calls - cached on the API.
+    `effort` (low … xhigh) goes to the CLI; "" leaves the CLI's default."""
     from . import claude_api, codex_backend
     if codex_backend.enabled():
         return codex_backend.call(prompt, system=system, timeout=timeout, kind=kind)
@@ -138,8 +149,11 @@ def _claude(prompt: str, model: str, timeout: float, env: dict | None,
     if not exe:
         raise RuntimeError("Claude Code CLI not installed")
     t0 = time.time()
+    argv = [exe, "-p", "--model", model, "--output-format", "json"]
+    if effort:
+        argv += ["--effort", effort]
     p = subprocess.run(
-        [exe, "-p", "--model", model, "--output-format", "json"],
+        argv,
         input=prompt, capture_output=True, text=True, encoding="utf-8",
         timeout=timeout, env={**os.environ, **(env or {})},
         creationflags=0x08000000)
@@ -183,6 +197,8 @@ def catalogue(lib) -> str:
     rows = []
     for name, s in sorted(lib.local().items()):
         params = ", ".join(f"{k}" + (f"={v!r}" if v else "")
+                           + (f" [{s.param_help[k]}]" if s.param_help.get(k)
+                              else "")
                            for k, v in s.params.items())
         rows.append(f"  {name}({params}) - {s.description[:110]}")
     return "\n".join(rows) or "  (none yet)"
@@ -230,7 +246,8 @@ def author(task: str, lib, settings: dict, env: dict | None = None,
     model = settings.get("author_model") or "opus"
     for attempt in range(2):
         try:
-            text = _claude(prompt, model, 300, env, system=system)
+            text = _claude(prompt, model, 300, env, system=system,
+                           effort=str(settings.get("effort") or ""))
         except Exception as e:
             return None, f"Claude could not write a script ({e})"
         got = _first_object(text)
@@ -290,8 +307,13 @@ save_script tool, so next time the app runs it in seconds without you.
   Where names repeat, use kind, nth, near or area:"content". A part you could only do by
   pixel position (a canvas, an unnamed icon) becomes an "observe" step with a clear goal
   and an expect.
-- Turn the things the person named (numbers, text, names, a search term) into params,
-  with this run's values as defaults, so the same script serves the next request like it.
+- Turn the things the person named (a city, a date, a product, a search term, text, numbers,
+  a person) into params, with this run's values as defaults and one line of param_help each
+  saying what the value is ("departure city", "travel date"). That is what tells the app next
+  time that "Fethiye to Ankara" is this same script with other values, not a new task to plan.
+  Use {name} in every step that mentions the value (goals, expects, URLs, window titles too):
+  save_script refuses a value written out in a step. The steps must work for other values -
+  never a fixed sequence of clicks that spells out this run's value.
 - Start with an "open" step (app or url, and "window"). open.app must be one of the APPS ON
   THIS MACHINE below, a program on PATH by its bare name (charmap, mspaint), or a Windows app
   URI (ms-clock:, ms-settings:display) - never a Start-menu search or Win+R: injected Windows
@@ -370,6 +392,174 @@ def open_apps(script) -> list[str]:
     return out
 
 
+#: Step fields a parameter's value can be written out in. Not `id` (a DOM id
+#: that happens to contain a word is the page's, not the person's), not
+#: `keys`, `app` or `script` (names of keys, programs and scripts).
+_VALUE_FIELDS = ("value", "url", "window", "goal")
+_SEL_TEXT = ("text", "near")
+
+
+def _whole(value: str, text: str) -> bool:
+    """Is `value` in `text` as whole words - "Ankara" in "Ankara Otogar",
+    but not "12" in "2012"?"""
+    return re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", text,
+                     re.IGNORECASE) is not None
+
+
+def hardcoded(script) -> list[str]:
+    """Where a parameter's default is written out in a step instead of as
+    {name}: 'steps[1].goal says "Fethiye" - use {destination}'.
+
+    A script that says Fethiye in a goal does Fethiye whatever the task
+    asks for, and the person who asked for Ankara finds out at the seat
+    map. So a learned script is refused until every such value is the
+    parameter. Two characters and up, whole words, any case.
+    """
+    probes = [(k, v.strip()) for k, v in script.params.items()
+              if len(v.strip()) >= 2]
+    if not probes:
+        return []
+    out: list[str] = []
+
+    def look(text: str, where: str) -> None:
+        for k, v in probes:
+            if _whole(v, text or ""):
+                out.append(f'{where} says "{v}" - use {{{k}}}')
+
+    def walk(steps, prefix: str) -> None:
+        for i, st in enumerate(steps):
+            w = f"{prefix}[{i}]"
+            for f in _VALUE_FIELDS:
+                look(getattr(st, f, ""), f"{w}.{f}")
+            for f in _SEL_FIELDS:
+                sel = getattr(st, f, None)
+                if sel is None:
+                    continue
+                for sf in _SEL_TEXT:
+                    look(getattr(sel, sf, ""), f"{w}.{f}.{sf}")
+                for a in sel.any:
+                    look(a, f"{w}.{f}.any")
+            for v in st.with_args.values():
+                look(v, f"{w}.with")
+            for v in st.for_each:
+                look(v, f"{w}.for_each")
+            if st.pick is not None:
+                look(st.pick.goal, f"{w}.pick.goal")
+                look(st.pick.reject, f"{w}.pick.reject")
+            walk(st.then, f"{w}.then")
+            walk(st.otherwise, f"{w}.else")
+            walk(st.steps, f"{w}.steps")
+
+    walk(script.steps, "steps")
+    return out
+
+
+#: Keys of a step's JSON whose strings `generalise` rewrites. A selector key
+#: holds either a bare string or an object with text/near/any.
+_GEN_KEYS = ("value", "url", "window", "goal", "text", "near", "reject")
+_GEN_LISTS = ("any", "for_each")
+
+
+def generalise(steps: list[dict], params: dict[str, str]) -> list[dict]:
+    """Put {name} back where a step says the parameter's value.
+
+    A rescue or a takeover fix was written looking at THIS run's screen, so
+    it says "Fethiye" where the script must say {destination}; folded in as
+    written, the script would do Fethiye for every later task. Longest
+    value first (so "Ankara Otogar" is not left as "{origin} Otogar"),
+    whole words, three characters and up - a two-digit number is too
+    likely to be something else on a screen.
+    """
+    probes = sorted(((k, v.strip()) for k, v in params.items()
+                     if len(v.strip()) >= 3), key=lambda kv: -len(kv[1]))
+    if not probes:
+        return steps
+
+    def fix(text: str) -> str:
+        for k, v in probes:
+            text = re.sub(r"(?<!\w)" + re.escape(v) + r"(?!\w)", "{" + k + "}",
+                          text, flags=re.IGNORECASE)
+        return text
+
+    def walk(node):
+        if isinstance(node, list):
+            return [walk(x) for x in node]
+        if not isinstance(node, dict):
+            return node
+        out = {}
+        for key, val in node.items():
+            if key in _SEL_FIELDS and isinstance(val, str):
+                out[key] = fix(val)
+            elif key in _GEN_KEYS and isinstance(val, str):
+                out[key] = fix(val)
+            elif key in _GEN_LISTS and isinstance(val, list):
+                out[key] = [fix(x) if isinstance(x, str) else x for x in val]
+            elif key == "with" and isinstance(val, dict):
+                out[key] = {k: fix(v) if isinstance(v, str) else v
+                            for k, v in val.items()}
+            else:
+                out[key] = walk(val)
+        return out
+
+    return [walk(s) for s in steps]
+
+
+#: Selector text that only holds for the run it was seen in: a bare number
+#: (a seat, a day of the month), a day with a Turkish or English month, a
+#: month with a year, a price. Measured 2026-10-17: a takeover's fix clicked
+#: "21" and expected "21 Kasım", and six later runs for other dates "passed"
+#: on the page's remembered search.
+_RUN_SPECIFIC = re.compile(
+    r"^\s*\d{1,3}\s*$"
+    r"|(?<!\w)\d{1,2}\s*(?:Oca|Şub|Sub|Mar|Nis|May|Haz|Tem|Ağu|Agu|Eyl|Eki|Kas|Ara"
+    r"|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\w*"
+    r"|(?:Ocak|Şubat|Mart|Nisan|Mayıs|Haziran|Temmuz|Ağustos|Eylül|Ekim|Kasım|Aralık"
+    r"|January|February|March|April|May|June|July|August|September|October|November"
+    r"|December)\s+20\d\d"
+    r"|\d[\d .,]*\s*(?:TL|₺)",
+    re.IGNORECASE)
+
+
+#: Typed digits with no {param}: a one-time code, a card or phone number. It
+#: is useless to the next run, and must not end up in a file people share.
+_TYPED_NUMBER = re.compile(r"^\s*\+?\d(?:[\s-]?\d){3,}\s*$")
+
+
+def run_specific(steps: list[dict]) -> list[str]:
+    """Where a patch's steps look for something that only this run had on
+    screen - 'steps[2].target "21"', 'steps[5].expect "21 Kasım"'. Such a
+    step passes next time only if the page still remembers this run, and
+    then the script does the old trip while reporting success."""
+    out: list[str] = []
+
+    def texts(s: dict):
+        for key in _SEL_FIELDS:
+            v = s.get(key)
+            if isinstance(v, str):
+                yield key, v
+            elif isinstance(v, dict):
+                for t in [v.get("text"), v.get("near"), *(v.get("any") or [])]:
+                    if isinstance(t, str) and t:
+                        yield key, t
+
+    def walk(steps, prefix: str) -> None:
+        for i, s in enumerate(steps):
+            if not isinstance(s, dict):
+                continue
+            for key, t in texts(s):
+                if "{" not in t and _RUN_SPECIFIC.search(t):
+                    out.append(f'{prefix}[{i}].{key} "{t}"')
+            # Named, never quoted: this line is shown and logged.
+            if _TYPED_NUMBER.match(str(s.get("value") or "")):
+                out.append(f"{prefix}[{i}].value (a typed number)")
+            for k in ("then", "else", "steps"):
+                if isinstance(s.get(k), list):
+                    walk(s[k], f"{prefix}[{i}].{k}")
+
+    walk(steps, "steps")
+    return out
+
+
 def _can_open(app: str) -> bool:
     """The runner's own answer, so the check and the replay never differ."""
     try:
@@ -436,6 +626,24 @@ def learn_script(raw, task: str, seen: str, engine: str = "claude",
         script = parse(raw, origin="learned")
     except ScriptError as e:
         return None, f"Not saved: {e}"
+    # What can change must be SAID, and must not also be written out in a
+    # step: that is the whole of what lets the next task reuse this script
+    # with other values instead of planning from scratch.
+    unhelped = [k for k in script.params if not script.param_help.get(k)]
+    if unhelped:
+        return None, ("Not saved: add param_help for "
+                      + ", ".join(repr(k) for k in unhelped)
+                      + " - a few words saying what the value is "
+                        "('departure city', 'travel date'), so the app and "
+                        "the person can see what can change next time. Then "
+                        "call save_script again.")
+    literal = hardcoded(script)
+    if literal:
+        return None, ("Not saved: a parameter's value is written out in a "
+                      "step, so the script would do this run's value whatever "
+                      "the next task asks for: " + "; ".join(literal[:8])
+                      + ". Put the {param} there instead, then call "
+                        "save_script again.")
     bad_apps = [a for a in open_apps(script) if not _can_open(a)]
     if bad_apps:
         return None, ("Not saved: the script cannot open "
@@ -476,10 +684,13 @@ def learn_script(raw, task: str, seen: str, engine: str = "claude",
         lib.reload()
         return None, f"Not saved: {e}"
     n = len(script.steps)
-    return script.name, (f"Saved {script.name} ({n} step{'s' if n != 1 else ''}, "
-                         f"params {dict(script.params) or 'none'}). Next time a "
-                         "task like this comes, the app runs it without you. "
-                         "Now finish with your final message.")
+    from script.schema import describe_params
+    can = describe_params(script)
+    return script.name, (f"Saved {script.name} ({n} step{'s' if n != 1 else ''}"
+                         + (f"; can change next time: {can}" if can else
+                            "; nothing in it changes between runs")
+                         + "). Next time a task like this comes, the app runs "
+                           "it without you. Now finish with your final message.")
 
 
 def resolves(name: str, lib=None) -> bool:
@@ -599,8 +810,17 @@ def extract_patch(text: str) -> dict | None:
     return None
 
 
-def apply_patch(lib, patch: dict, fallback_where: str = "") -> tuple[bool, str]:
-    """Splice Claude's steps in place of the failed one. Backs up first."""
+def apply_patch(lib, patch: dict, fallback_where: str = "",
+                by: str = "claude", values: dict | None = None
+                ) -> tuple[bool, str]:
+    """Splice Claude's steps in place of the failed one. Backs up first.
+
+    The steps were written for THIS run's values (a takeover's final
+    message, a rescue's answer), so those values in them become {name}
+    again before they go in - see `generalise`. `values` are the run's
+    parameters; the script's saved defaults are only the fallback, because
+    a run for Izmir says Izmir where the defaults say Fethiye. The result
+    is unverified until it replays cleanly."""
     from script.library import step_json, to_json
     from script.schema import _step, parse, ScriptError
 
@@ -613,9 +833,18 @@ def apply_patch(lib, patch: dict, fallback_where: str = "") -> tuple[bool, str]:
     script = lib.local().get(name)
     if script is None or not path:
         return False, f"no script {name!r} to patch"
+    used = {**script.params, **{k: str(v) for k, v in (values or {}).items()
+                                if k in script.params}}
+    gen = generalise(list(patch.get("steps") or []), used)
+    specific = run_specific(gen)
+    if specific:
+        return False, ("patch refused - it only holds for this run's screen: "
+                       + "; ".join(specific[:5])
+                       + ". A seat number, a day, a price or a code is not a "
+                         "step the next run can repeat; the script is left as "
+                         "it was")
     try:
-        new = [_step(s, f"{name}.patch[{i}]")
-               for i, s in enumerate(patch.get("steps") or [])]
+        new = [_step(s, f"{name}.patch[{i}]") for i, s in enumerate(gen)]
     except ScriptError as e:
         return False, f"patch rejected: {e}"
     if not new:
@@ -640,8 +869,10 @@ def apply_patch(lib, patch: dict, fallback_where: str = "") -> tuple[bool, str]:
 
     raw["version"] = int(raw.get("version") or 1) + 1
     raw["trust"] = "draft"
-    raw["patched_by"] = "claude"
+    raw["patched_by"] = by
     raw["patched_at"] = time.strftime("%Y-%m-%d %H:%M")
+    # A changed script has not replayed yet, whatever the old one had done.
+    raw["verified"] = False
     try:
         fixed = parse(raw, origin="patch")
     except ScriptError as e:
@@ -655,3 +886,28 @@ def apply_patch(lib, patch: dict, fallback_where: str = "") -> tuple[bool, str]:
         shutil.copy2(src, hist)
     _write_back(lib, fixed)
     return True, f"{name} v{fixed.version}: step {where} replaced by {len(new)} step(s)"
+
+
+def fold_fixes(lib, fixes: list[dict],
+               values: dict | None = None) -> tuple[int, list[str]]:
+    """After a run that needed rescues and then WORKED: write what each
+    rescue did into the script, in place of the step that was stuck, so
+    the next run needs no rescue (and no Opus). Until 2026-10-17 a rescued
+    run left the script exactly as it was, and the same step was rescued
+    again - at the same price - every time.
+
+    One fix per step (the last one that worked, when a step inside a loop
+    was rescued more than once), applied last step first so an earlier
+    splice cannot move the index a later `where` points at.
+    """
+    last: dict[str, dict] = {}
+    for fx in fixes:
+        if fx.get("where") and fx.get("steps"):
+            last[str(fx["where"])] = fx
+    done, notes = 0, []
+    for where in reversed(list(last)):
+        ok, msg = apply_patch(lib, {"at": where, "steps": last[where]["steps"]},
+                              by="rescue", values=values)
+        notes.append(msg)
+        done += int(ok)
+    return done, notes

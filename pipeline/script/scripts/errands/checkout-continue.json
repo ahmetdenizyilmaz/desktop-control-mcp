@@ -5,6 +5,9 @@
   "params": {
     "code": ""
   },
+  "param_help": {
+    "code": "the one-time code from the SMS, if one is sent"
+  },
   "trust": "draft",
   "steps": [
     {

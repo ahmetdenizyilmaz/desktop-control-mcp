@@ -5,6 +5,9 @@
   "params": {
     "title": ""
   },
+  "param_help": {
+    "title": "a word from the tab's title"
+  },
   "trust": "trusted",
   "steps": [
     {

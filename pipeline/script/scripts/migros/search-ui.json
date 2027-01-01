@@ -3,6 +3,9 @@
   "version": 1,
   "description": "The same search, driven through the UI instead of the URL. Slower, and kept because not every app has an addressable search.",
   "params": {"product": ""},
+  "param_help": {
+    "product": "the search term"
+  },
   "trust": "draft",
   "steps": [
     {"do": "click", "target": {"id": "product-search-combobox--trigger"},

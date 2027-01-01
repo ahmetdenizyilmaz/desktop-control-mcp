@@ -7,6 +7,11 @@
     "link": "Jobs",
     "page": "Python Job Board"
   },
+  "param_help": {
+    "url": "the page to open",
+    "link": "the menu link to click, as it reads on the page",
+    "page": "a word from the title of the page that opens"
+  },
   "trust": "draft",
   "listed": true,
   "tags": [

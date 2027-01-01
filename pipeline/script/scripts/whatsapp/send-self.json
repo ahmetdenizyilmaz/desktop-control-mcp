@@ -3,6 +3,9 @@
   "version": 1,
   "description": "Send one message in the open chat.",
   "params": {"message": ""},
+  "param_help": {
+    "message": "the message to send"
+  },
   "trust": "draft",
   "steps": [
     {"do": "click", "target": {"text": "Type a message", "kind": "edit"},

@@ -1188,6 +1188,32 @@ check("a script survives a save/load round trip unchanged",
       lib_mod.to_json(once) == lib_mod.to_json(twice),
       json.dumps(lib_mod.to_json(twice))[:120])
 
+# -- param_help: what a saved task lets the person change -------------------
+
+from script.schema import describe_params                       # noqa: E402
+
+ph = parse({"name": "trip", "params": {"origin": "Ankara", "date": ""},
+            "param_help": {"origin": "departure city"},
+            "steps": [{"do": "type", "value": "{origin} {date}"}]})
+check("param_help is kept beside the defaults",
+      ph.param_help == {"origin": "departure city"})
+check("…and survives a round trip",
+      parse(lib_mod.to_json(ph)).param_help == {"origin": "departure city"}
+      and lib_mod.to_json(ph)["param_help"] == {"origin": "departure city"})
+check("what can change, in words, names every parameter",
+      describe_params(ph) == "origin (departure city), date",
+      describe_params(ph))
+raises("param_help for something that is not a parameter is refused",
+       lambda: parse({"name": "t", "params": {"origin": ""},
+                      "param_help": {"dest": "arrival city"},
+                      "steps": [{"do": "wait", "seconds": 0}]}),
+       "not parameters")
+raises("param_help that is not an object is refused",
+       lambda: parse({"name": "t", "params": {"origin": ""},
+                      "param_help": "origin: city",
+                      "steps": [{"do": "wait", "seconds": 0}]}),
+       "param_help must be an object")
+
 # -- the shipped examples parse --------------------------------------------
 
 shipped = Library()
@@ -1273,6 +1299,23 @@ check("rescue_tries=2 asks the helper twice when the first try fails",
 check("the second try is told what the first one did",
       hp.calls[1]["history"] and "try 1" in hp.calls[1]["history"][0],
       str(hp.calls[1]["history"] if len(hp.calls) > 1 else "no 2nd call"))
+check("what the successful rescue did is kept, as steps, for the script",
+      rep.fixes == [{"where": "t.steps[0]", "why": "the button is OK",
+                     "steps": [{"do": "click", "target": {"text": "OK",
+                                                          "match": "exact"}}]}],
+      str(rep.fixes))
+
+hp = FakeHelper([{"why": "the code field", "steps": [
+    {"do": "type", "into": {"text": "Kod"}, "value": "482913"}]}])
+ar = FakeActuator()
+rn = run_script({"name": "t", "params": {"code": ""}, "steps": [
+    {"do": "type", "into": {"text": "Missing"}, "value": "{code}"}]},
+    FakeWatcher(scene(el("edit", "Kod", 10, 10))), ar, helper=hp)
+rn._read.add("482913")                       # as `wait_message` records it
+rep = rn.run({"code": "482913"})
+check("a rescue that types a code this run read works, but is not kept",
+      rep.ok and len(rep.rescued) == 1 and rep.fixes == [],
+      f"ok={rep.ok} {ar.log} {rep.fixes}")
 
 hp1 = FakeHelper([{"steps": []}, {"steps": []}])
 rep = run_script({"name": "t", "steps": [

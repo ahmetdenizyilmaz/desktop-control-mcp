@@ -5,6 +5,9 @@
   "params": {
     "mode": "Scientific"
   },
+  "param_help": {
+    "mode": "the mode to switch to: Standard, Scientific, Programmer or Date calculation"
+  },
   "trust": "draft",
   "listed": true,
   "tags": [

@@ -804,11 +804,20 @@ def rerank(query: str, candidates: Sequence[Mapping[str, Any]], *,
     for i, row in enumerate(candidates):
         name = row.get("name", "")
         desc = (row.get("description") or "").strip()
+        # What the job lets the person change: a request for another city
+        # or date is this job with other values, not a different job.
+        slots = (row.get("slots") or "").strip()
+        if slots:
+            desc = (f"{desc} (can change: {slots})" if desc
+                    else f"can change: {slots}")
         crit[str(i)] = f"{name} — {desc}" if desc else str(name)
     crit["none"] = "None of these is the job being described"
     d = c.ask({"asked_for": query},
               {"job": jev.Choice(instructions="Which saved job is the person "
-                                              "describing?", criteria=crit)})
+                                              "describing? A job's changeable "
+                                              "parts (a city, a date, a "
+                                              "product) may differ from the "
+                                              "request.", criteria=crit)})
     v = _gate(d, "job", at)
     if not v.act:
         return None, v

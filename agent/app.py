@@ -73,6 +73,12 @@ SETTINGS_FILE = paths.data("settings.json")
 DEFAULTS = {
     "automation_level": "auto",         # supervised | auto
     "model": "",                        # blank = whatever Claude Code is set to
+    #: Reasoning effort for every Claude call the app makes (the agent, the
+    #: observe/rescue rounds, the Claude decider): low, medium, high or
+    #: xhigh. Blank = each route's own default - measured 2026-10-17 that
+    #: was the person's Claude Code setting (xhigh) for Opus CLI calls,
+    #: medium for Haiku CLI calls and for the SDK agent.
+    "effort": "",
     # Used only if the main model cannot serve the request (overloaded, or the
     # account is out of capacity for it). Blank = no fallback, the task fails.
     "fallback_model": "",
@@ -103,6 +109,11 @@ DEFAULTS = {
     # Which service answers Jev's decisions. Its key lives in the vault;
     # openrouter shares the key the Claude-via-OpenRouter option uses.
     "jev_backend": "openrouter",
+    # Which decision model that service runs. Empty = the service's own Jev.
+    # "cloudflare/clef" is the open-source, Jev-compatible model (measured
+    # 2026-10-19: every answer right on a 10-case bench, ~100 ms slower);
+    # "cloudflare/clef-flash" is cheaper but too unsure for the gates.
+    "jev_model": "",
     # How sure Jev must be that a saved script IS the task before running it.
     "jev_min_confidence": 0.6,
     # A stuck script step goes to Claude (with a screenshot) this many times
@@ -168,6 +179,7 @@ DEFAULTS = {
 SETTINGS_SCHEMA: dict[str, tuple] = {
     "automation_level": ("choice", ["supervised", "auto"]),
     "model": ("str", 120), "fallback_model": ("str", 120),
+    "effort": ("choice", ["", "low", "medium", "high", "xhigh"]),
     "provider": ("choice", ["anthropic", "openrouter", "gemini", "custom"]),
     "base_url": ("str", 300),
     "max_output_tokens": ("int", 0, 128000),
@@ -177,6 +189,7 @@ SETTINGS_SCHEMA: dict[str, tuple] = {
     "scripts_first": ("bool",), "author_scripts": ("bool",),
     "author_when": ("choice", ["after", "before"]),
     "jev_backend": ("choice", ["openrouter", "typesafe", "cloudflare"]),
+    "jev_model": ("str", 120),
     "jev_min_confidence": ("float", 0.3, 0.99),
     "rescue_tries": ("int", 0, 5), "rescue_model": ("str", 120),
     "decider": ("choice", ["jev", "claude"]), "decider_model": ("str", 120),
@@ -270,6 +283,39 @@ def load_settings() -> dict:
 
 def save_settings(s: dict) -> None:
     SETTINGS_FILE.write_text(json.dumps(s, indent=2), encoding="utf-8")
+
+
+def model_label(settings: dict) -> str:
+    """'Operator: Claude Opus 5.5' - what the screen overlay shows while a
+    task runs: the model that is driving, not the name of the harness."""
+    if (settings.get("planning_engine") or "claude") == "codex":
+        return f"Operator: Codex {settings.get('codex_model') or ''}".rstrip()
+    raw = (settings.get("model") or "").strip()
+    if not raw:
+        return "Operator: Claude (default model)"
+    parts = raw.replace("_", "-").split("-")
+    words, nums = [], []
+    for p in parts:
+        (nums if p.isdigit() else words).append(p)
+    name = " ".join(w.capitalize() for w in words)      # claude-opus -> Claude Opus
+    if not name.lower().startswith("claude"):
+        name = "Claude " + name
+    return f"Operator: {name}" + (f" {'.'.join(nums)}" if nums else "")
+
+
+def _can_change(name: str) -> str:
+    """' Can change next time: origin (departure city), …' for a script
+    just learned - the person should see at once what the saved task
+    takes as given and what they may ask differently."""
+    try:
+        from core import pipeline_bridge as bridge
+        from script.schema import describe_params
+        sc = bridge.library(fresh=True).local().get(name)
+        line = describe_params(sc) if sc is not None else ""
+    except Exception:
+        return ""
+    return (f" Can change next time: {line}." if line
+            else " Nothing in it changes between runs.")
 
 
 def _blank_usage() -> dict:
@@ -789,6 +835,9 @@ class Agent:
         if self._question is not None or tool in _WAIT_TOOLS:
             return overlay.ORANGE
         return overlay.BLUE
+
+    def _operator_label(self) -> str:
+        return model_label(self.settings)
 
     def _refresh_border(self) -> None:
         """Apply the current colour; a no-op unless the state changed."""
@@ -1380,7 +1429,9 @@ class Agent:
             (blocks if is_block else
              groups.setdefault(name.split("/")[0], [])).append({
                 "name": name, "description": sc.description,
-                "params": dict(sc.params), "trust": sc.trust.value,
+                "params": dict(sc.params),
+                "param_help": dict(getattr(sc, "param_help", {}) or {}),
+                "trust": sc.trust.value,
                 "version": sc.version, "steps": len(sc.steps),
                 "jev": name in jev_names,
                 "authored": sc.extra.get("authored_by") == "claude",
@@ -1743,7 +1794,7 @@ class Agent:
         watchdog.start()
         watchdog.begin(self._task_id, task[:60])
 
-        self.arbiter = Arbiter(owner=APP_TITLE)
+        self.arbiter = Arbiter(owner=self._operator_label())
         if not self.arbiter.start():
             self._say("error", f"Could not take control: {self.arbiter.state.detail}")
             self.running = False
@@ -1806,7 +1857,8 @@ class Agent:
                 if learn and saved:
                     self._say("system", f"Saved script {saved} from this run — "
                                         f"next time Jev runs it without Claude. "
-                                        f"See the Scripts tab.")
+                                        f"See the Scripts tab."
+                                        + _can_change(saved))
                 elif learn and not self._cancel.is_set():
                     self._say("system", "Repeat task was ticked, but Claude did "
                                         "not save a script for it.")
@@ -2077,6 +2129,8 @@ class Agent:
 
         opts = ClaudeAgentOptions(
             system_prompt=tools_sdk.SYSTEM_PROMPT,
+            # The same effort the CLI routes get; None = the SDK's default.
+            effort=(self.settings.get("effort") or None),
             mcp_servers={"desktop": tools_sdk.build_server()},
             allowed_tools=allowed,
             # Use ONLY the tools this app provides. Without this the agent

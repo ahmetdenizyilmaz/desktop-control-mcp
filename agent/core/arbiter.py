@@ -123,7 +123,10 @@ class Arbiter:
         try:
             from lock_manager import LockManager
             self._lock_mgr = LockManager()
-            ok, msg = self._lock_mgr.ensure_locked()
+            # Our own name on the screen overlay ("Operator: Claude Opus
+            # 5.5"), not the lock manager's guess from the parent process,
+            # which read "Claude Code" whatever model was driving.
+            ok, msg = self._lock_mgr.ensure_locked(owner=self.owner)
             if not ok:
                 self.state.control = Control.BLOCKED
                 self.state.detail = msg
@@ -181,6 +184,16 @@ class Arbiter:
         return False
 
     # -- visibility ------------------------------------------------------
+    def set_owner(self, name: str) -> None:
+        """Rename who is shown as driving - the model changed mid-task."""
+        self.owner = name
+        self.state.owner = name
+        if self._overlay is not None and self._use_overlay:
+            try:
+                self._overlay.set_owner(name)
+            except Exception:
+                pass
+
     def note(self, text: str) -> None:
         """Show what is being done, on screen, while it happens."""
         if self._overlay is not None and self._use_overlay:
