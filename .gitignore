@@ -40,6 +40,7 @@ Thumbs.db
 # Credentials. vault.json is the DPAPI secret store, .daemon-token is a live
 # token. Neither belongs in history, encrypted or not.
 agent/vault.json
+agent/vault.json.*.part
 agent/.daemon-token
 
 # Browser session state: cookies, logins, 61MB of Chromium profile.

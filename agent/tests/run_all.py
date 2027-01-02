@@ -39,6 +39,8 @@ SUITES = [
     ("test_labelling", "OCR labelling of unnamed controls", True),
     ("test_browser", "browser control", False),
     ("test_phase11", "indexed page, batched actions, remembered selectors", False),
+    ("test_drive", "whole web tasks, and what is never pressed", False),
+    ("test_web_memory", "web tasks done before, and the calls to the models", False),
     ("test_phase12", "recording the browser, and replaying it", False),
     ("test_codex_backend", "Codex routing, login status and cancellation", False),
     ("test_engine", "script engine — Jev first, Claude second, you third", False),

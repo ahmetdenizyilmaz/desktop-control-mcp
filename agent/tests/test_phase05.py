@@ -172,6 +172,16 @@ def main() -> int:
         # password must not carry it to Telegram or into a mail body.
         v2 = Vault(tmp / "vault.json")
         v2.put("leaky", "SuperSecret123")
+        torn = Vault(tmp / "torn.json")
+        torn.put("one", "1")
+        torn.path.write_text('{"version": 1, "sec', encoding="utf-8")
+        try:
+            torn.put("two", "2")
+            kept = False
+        except VaultError:
+            kept = torn.path.read_text(encoding="utf-8").endswith('"sec')
+        check("a vault that cannot be read is never overwritten", kept)
+        check("and leaves no half-written file behind", not list(tmp.glob("*.part")))
         import core.secrets as sec
         real, sec.vault = sec.vault, v2
         try:

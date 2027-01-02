@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import paths
+from . import page_actions, page_reader, paths
 from typing import Any
 
 PROFILE_DIR = paths.data("browser_profile")
@@ -377,7 +377,7 @@ class Browser:
         return self._page
 
     # -- navigation ------------------------------------------------------
-    def goto(self, url: str, wait: str = "domcontentloaded") -> dict:
+    def goto(self, url: str, wait: str = "domcontentloaded", timeout: int = 45000) -> dict:
         # Add a scheme only when there is none at all. Testing for "http"
         # specifically mangles every other scheme — file://, about:, data: —
         # into https://file///... which then fails DNS.
@@ -392,7 +392,7 @@ class Browser:
             self.start(headless=False)
 
         page = self._ensure()
-        page.goto(url, wait_until=wait, timeout=45000)
+        page.goto(url, wait_until=wait, timeout=timeout)
 
         body = ""
         try:
@@ -483,83 +483,44 @@ class Browser:
     #: throws the old ones away.
     IDX_ATTR = "data-da-idx"
 
-    SNAPSHOT_JS = r"""(maxN) => {
-      const SEL = 'a,button,input,select,textarea,summary,'
-        + '[role=button],[role=link],[role=tab],[role=checkbox],[role=radio],'
-        + '[role=menuitem],[role=option],[role=switch],[contenteditable=true],'
-        + '[onclick]';
-      document.querySelectorAll('[data-da-idx]').forEach(e =>
-        e.removeAttribute('data-da-idx'));
-      const vh = innerHeight, vw = innerWidth;
-      const out = [];
-      let i = 0;
-      for (const el of document.querySelectorAll(SEL)) {
-        if (i >= maxN) break;
-        const r = el.getBoundingClientRect();
-        if (r.width < 2 || r.height < 2) continue;
-        const cs = getComputedStyle(el);
-        if (cs.visibility === 'hidden' || cs.display === 'none'
-            || cs.opacity === '0') continue;
-        const tag = el.tagName.toLowerCase();
-        // See elements(): a web component puts the authored accessible name
-        // on the custom element and leaves the inner <input> bare, so a
-        // wrapper's aria-label has to outrank a placeholder. Bounded to
-        // three levels — a wrapper is near, a labelled page region is not.
-        let wrapper = '';
-        let par = el.parentElement;
-        for (let d = 0; d < 3 && par && !wrapper; d++, par = par.parentElement) {
-          wrapper = (par.getAttribute('aria-label') || '').trim();
-        }
-        // A password is never read, by either route. RECORD_JS below has
-        // always refused to capture one; this snapshot did not, in two
-        // places — the `value` field, and the last link of the name chain,
-        // where a password box with no label would be NAMED after its own
-        // contents. A snapshot goes to the model, and on the fast path to a
-        // third-party decision API and a plaintext journal on disk.
-        const secret = (el.getAttribute('type') || '').toLowerCase() === 'password';
-        const name = (el.getAttribute('aria-label') || el.innerText
-                      || wrapper || el.placeholder || el.title
-                      || el.getAttribute('name') || (secret ? '' : el.value) || '')
-                     .replace(/\s+/g, ' ').trim().slice(0, 70);
-        el.setAttribute('data-da-idx', String(i));
-        out.push({
-          i: i,
-          tag: tag,
-          type: (el.getAttribute('type') || '').toLowerCase(),
-          role: el.getAttribute('role') || '',
-          name: name,
-          value: (!secret && (tag === 'select' || tag === 'input'
-                              || tag === 'textarea'))
-                 ? String(el.value || '').slice(0, 40) : '',
-          checked: !!el.checked,
-          disabled: !!el.disabled,
-          testid: el.getAttribute('data-testid') || el.getAttribute('data-test')
-                  || el.id || '',
-          inview: r.top < vh && r.bottom > 0 && r.left < vw && r.right > 0,
-          options: tag === 'select'
-            ? Array.from(el.options).slice(0, 8).map(o => o.text.trim()) : []
-        });
-        i++;
-      }
-      return {elements: out, title: document.title, url: location.href,
-              scrollY: Math.round(scrollY),
-              scrollMax: Math.max(0, document.body.scrollHeight - innerHeight)};
-    }"""
-
     def snapshot(self, limit: int = 120) -> dict:
         """Index every interactive element, stamping the DOM so it stays exact.
 
         This is the difference between "click the thing called Submit" — which
         has to be searched for, ambiguously, on every single action — and
         "click 12", which is one attribute selector.
+
+        Frames count too: a cookie notice or a payment field is often in one.
+        What is kept when a page has more than `limit`: see page_reader.trim.
         """
         page = self._ensure()
-        try:
-            data = page.evaluate(self.SNAPSHOT_JS, limit)
-        except Exception as e:
-            self.last_error = f"{type(e).__name__}: {e}"
-            return {"elements": [], "title": "", "url": "",
-                    "error": self.last_error}
+        data, rows, self._frames = None, [], []
+        for n, frame in enumerate(page.frames[:12]):
+            start = n * 2000
+            try:
+                if n:
+                    if page_reader.is_ad(frame.url) or frame.is_detached():
+                        continue
+                    box = frame.frame_element().bounding_box()
+                    if not box or box["width"] < 40 or box["height"] < 20:
+                        continue
+                got = frame.evaluate(page_reader.READ_JS, [start, 1500])
+            except Exception as e:
+                if n:
+                    continue                          # a frame that just left
+                self.last_error = f"{type(e).__name__}: {e}"
+                return {"elements": [], "title": "", "url": "",
+                        "error": self.last_error}
+            if n:
+                for e in got["elements"]:
+                    e["frame"] = got["title"] or "frame"
+                data["messages"] += got["messages"]
+            else:
+                data = got
+            self._frames.append((start, frame))
+            rows += got["elements"]
+        data["total"] = len(rows)
+        data["elements"] = page_reader.trim(rows, limit)
         self._snap = data
         return data
 
@@ -578,31 +539,50 @@ class Browser:
         lines = []
         for e in els:
             bits = []
-            if e.get("type"):
-                bits.append(e["type"])
+            if e.get("type") or e.get("role"):
+                bits.append(e.get("type") or e["role"])
             if e.get("value"):
                 bits.append('value="%s"' % e["value"])
-            if e.get("checked"):
-                bits.append("checked")
-            if e.get("disabled"):
-                bits.append("disabled")
+            for flag in ("checked", "selected", "expanded", "required",
+                         "invalid", "readonly", "disabled"):
+                if e.get(flag):
+                    bits.append(flag)
             if e.get("options"):
                 bits.append("options=" + "|".join(e["options"]))
-            attrs = (" " + " ".join(bits)) if bits else ""
-            lines.append("[%d]<%s%s>%s" % (e["i"], e["tag"], attrs,
-                                           e.get("name", "")))
+            line = "[%d]<%s%s>%s" % (e["i"], e["tag"],
+                                     (" " + " ".join(bits)) if bits else "",
+                                     e.get("name", ""))
+            if e.get("group"):
+                line += " (%s)" % e["group"]
+            if e.get("hint"):
+                line += " (hint: %s)" % e["hint"]
+            if e.get("context"):
+                line += " — in: %s" % e["context"]
+            if e.get("covered"):
+                line += " — COVERED by: %s" % e["covered"]
+            lines.append(line)
         head = "%s — %s" % (snap.get("title", ""), snap.get("url", ""))
+        for said in snap.get("dialogs") or []:
+            head += "\nDIALOG OPEN: " + said
+        for said in snap.get("messages") or []:
+            head += "\nPAGE SAYS: " + said
         tail = ""
+        if snap.get("total", 0) > len(snap.get("elements", [])):
+            tail += "\n(%d more controls are not listed)" % (
+                snap["total"] - len(snap["elements"]))
         if snap.get("scrollMax"):
-            tail = "\n(scrolled %s of %spx — scroll for more)" % (
+            tail += "\n(scrolled %s of %spx — scroll for more)" % (
                 snap.get("scrollY", 0), snap["scrollMax"])
         return head + "\n" + "\n".join(lines) + tail
 
     def _by_index(self, idx: int):
         """Locator for a stamped index, or None if the page has moved on."""
-        page = self._ensure()
+        where = self._ensure()
+        for start, frame in getattr(self, "_frames", []):
+            if start <= int(idx) < start + 2000 and start:
+                where = frame
         try:
-            loc = page.locator('[%s="%d"]' % (self.IDX_ATTR, int(idx)))
+            loc = where.locator('[%s="%d"]' % (self.IDX_ATTR, int(idx)))
             return loc if loc.count() > 0 else None
         except Exception:
             return None
@@ -681,13 +661,16 @@ class Browser:
         try:
             return el.evaluate(
                 """e => {
+                    const only = s => document.querySelectorAll(s).length === 1 ? s : '';
                     const t = e.getAttribute('data-testid')
                            || e.getAttribute('data-test');
-                    if (t) return '[data-testid="' + t + '"]';
-                    if (e.id) return '#' + CSS.escape(e.id);
+                    if (t) return only('[data-testid="' + t + '"]')
+                               || only('[data-test="' + t + '"]');
+                    if (e.id) return only('#' + CSS.escape(e.id));
                     const n = e.getAttribute('name');
-                    if (n) return e.tagName.toLowerCase()
-                                  + '[name="' + n + '"]';
+                    // Radio buttons share one name: it does not say which.
+                    if (n) return only(e.tagName.toLowerCase()
+                                       + '[name="' + n + '"]');
                     return '';
                 }""")
         except Exception:
@@ -705,7 +688,9 @@ class Browser:
         do = (step.get("do") or "").lower()
         target = step.get("target")
         value = step.get("value", "")
-        label = str(step.get("label") or target or "")
+        # Only a real name is worth remembering. A bare number means another
+        # control on the next page, and "4" then pressed the wrong one.
+        label = str(step.get("label") or (target if isinstance(target, str) else "") or "")
 
         if do in ("goto", "open"):
             r = self.goto(str(value or target))
@@ -728,11 +713,11 @@ class Browser:
         # for 0" when the real problem is a misspelled action sends the caller
         # looking in entirely the wrong place.
         ELEMENT_ACTIONS = ("click", "fill", "type", "select", "check",
-                           "uncheck", "hover")
+                           "uncheck", "hover", "set")
         if do not in ELEMENT_ACTIONS:
             return {"ok": False, "did": "",
                     "error": f"unknown action {do!r}",
-                    "hint": "one of: goto, click, fill, select, check, uncheck, "
+                    "hint": "one of: goto, click, set, fill, select, check, uncheck, "
                             "hover, press, scroll, wait, read"}
 
         loc, how = None, ""
@@ -779,7 +764,20 @@ class Browser:
 
         try:
             if do == "click":
-                loc.click(timeout=8000)
+                why = page_actions.press(loc, self)
+                if why:
+                    raise RuntimeError(why)
+            elif do == "set":
+                # Whatever kind of field it is, and checked afterwards.
+                idx = loc.first.get_attribute(self.IDX_ATTR)
+                if idx is None:
+                    self.snapshot(limit=400)
+                    idx = loc.first.get_attribute(self.IDX_ATTR)
+                r = page_actions.set_field(self, int(idx or -1), str(value),
+                                           choose=step.get("choose"))
+                if not r["ok"]:
+                    raise RuntimeError(r["error"])
+                return {"ok": True, "did": r["did"], "value": r["value"]}
             elif do in ("fill", "type"):
                 loc.fill(str(value), timeout=8000)
             elif do == "select":
@@ -795,7 +793,7 @@ class Browser:
                 self.remember(label, remembered, ok=False)
             # Playwright's exception class is just "Error"; the useful part
             # is the first line of the message.
-            first = str(e).strip().splitlines()[0][:110] if str(e).strip() else ""
+            first = (str(e).strip().splitlines() or [""])[0][:110 if do != "set" else 600]
             return {"ok": False, "did": "",
                     "error": f"{do} failed: {first or type(e).__name__}"}
 
@@ -840,11 +838,22 @@ class Browser:
                 "title": (self._page.title() if self._page else "")}
 
     def text(self, max_chars: int = 6000) -> str:
-        page = self._ensure()
-        try:
-            return page.inner_text("body")[:max_chars]
-        except Exception:
-            return ""
+        """What the page says, and after it what its frames say: a shop or an
+        editor inside a frame is the page, as far as the person can see."""
+        out, left = [], max_chars
+        for frame in [self._ensure(), *self.inner_frames()]:
+            try:
+                said = frame.inner_text("body", timeout=3000)[:max(left, 0)]
+            except Exception:
+                continue
+            if said.strip():
+                out.append(said)
+                left -= len(said)
+        return "\n".join(out)
+
+    def inner_frames(self) -> list:
+        """The frames that held controls when the page was last read."""
+        return [f for start, f in getattr(self, "_frames", []) if start and not f.is_detached()][:4]
 
     # -- action ----------------------------------------------------------
     def click(self, name: str = "", role: str = "", testid: str = "",
@@ -1127,15 +1136,19 @@ class ThreadedBrowser:
                 object.__setattr__(self, "_busy", False)
                 done.set()
 
-    def _call(self, fn, args, kwargs):
+    def with_page(self, fn, timeout: float = 300):
+        """Run fn(browser) on the browser's own thread, as one piece of work."""
+        return self._call(lambda: fn(self._inner), (), {}, timeout)
+
+    def _call(self, fn, args, kwargs, timeout: float = 300):
         # Already on the worker: call straight through, or we would deadlock
         # waiting for ourselves.
         if threading.current_thread() is self._thread:
             return fn(*args, **kwargs)
         box, done = [], threading.Event()
         self._q.put((fn, args, kwargs, box, done))
-        if not done.wait(timeout=300):
-            raise TimeoutError("browser call did not return within 300s")
+        if not done.wait(timeout=timeout):
+            raise TimeoutError(f"browser call did not return within {timeout:.0f}s")
         kind, value = box[0]
         if kind == "err":
             raise value

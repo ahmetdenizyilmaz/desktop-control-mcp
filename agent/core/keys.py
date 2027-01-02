@@ -33,7 +33,9 @@ def _secret(name: str) -> str:
     if not name:
         return ""
     try:
-        return vault.get(name) if vault.has(name) else ""
+        # peek: asking a question is not "typing a password somewhere", and
+        # counting it rewrote the whole vault each time a client was made.
+        return vault.peek(name) if vault.has(name) else ""
     except Exception:
         return ""
 

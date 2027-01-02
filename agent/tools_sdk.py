@@ -2320,7 +2320,9 @@ async def web_do(args: dict[str, Any]) -> dict:
     time and one done as a batch.
 
     `do` is one of: goto, click, fill, select, check, uncheck, hover, press,
-    scroll, wait, read. `target` is a number from web_page, or a name.
+    scroll, wait, read, set. `target` is a number from web_page, or a name.
+    `set` gives ANY kind of field its value - text, dropdown, radio, tick,
+    suggestion list, calendar (dates as YYYY-MM-DD) - and checks the result.
     Always pass `label` — a short stable name for what you are acting on. It
     is what lets the second run of this task skip the search entirely.
 
@@ -2371,6 +2373,70 @@ async def web_do(args: dict[str, Any]) -> dict:
         lines.append(f"Now at {r.get('url', '')}"
                      + (f"  ({r['title']})" if r.get("title") else ""))
     _observed("\n".join(seen_rows))
+    return _ok("\n".join(lines))
+
+
+#: Writes the next steps of a web task: (prompt, picture or None) -> reply.
+#: The app sets it, because the app knows which model and account to use.
+_web_planner = None
+#: A small, cheap model for tasks that were done before (core/web_memory.py).
+_web_quick = None
+_web_settings: dict = {}
+
+
+def set_web_planner(plan, settings: dict | None = None, quick=None) -> None:
+    global _web_planner, _web_quick, _web_settings
+    _web_planner, _web_quick, _web_settings = plan, quick, dict(settings or {})
+
+
+@tool("web_task",
+      "Hand over a whole web task in one call: open a site, search, fill in a "
+      "form, read the answer. Several times faster than doing it step by step. "
+      "Put everything it needs into `task`: every value, and where to stop.",
+      {"task": str, "url": str})
+async def web_task(args: dict[str, Any]) -> dict:
+    """See core/drive.py. What it may not press without the person - anything
+    that pays, and a final button the person never asked for - it asks about,
+    and the answer comes from the person, never from the model calling this.
+    """
+    b = _blocked()
+    if b:
+        return _ok(b)
+    task = (args.get("task") or "").strip()
+    if not task:
+        return _ok("Say what the task is.")
+    if _web_planner is None:
+        return _ok("web_task is not available here. Use web_open, web_page and web_do.")
+    from core import keys
+    from core.channel import channel
+    from core.drive import Driver
+
+    try:
+        decider = keys.jev_client(_web_settings)
+    except Exception:
+        decider = None
+
+    def ask(question: str) -> bool:
+        return channel.ask(question, approve_deny=True, timeout_s=900, cancelled=should_stop).ok
+
+    memory = None
+    if _web_settings.get("remember_web_tasks", True):
+        from core import paths
+        from core.web_memory import Memory
+        memory = Memory(paths.data("workspace", "web_tasks.json"))
+
+    def go(page):
+        return Driver(page, plan=_web_planner, client=decider, ask=ask, said=_current_task(), memory=memory, quick=_web_quick,
+                      say=lambda m: _note(m.strip()[:60]), stopped=lambda: bool(_blocked())
+                      ).run(task, (args.get("url") or "").strip())
+
+    r = browser.with_page(go, timeout=_TOOL_BUDGETS["web_task"] - 20)
+    _note(f"web_task {'done' if r.ok else 'not finished'}: {r.steps} steps")
+    lines = [f"{'DONE' if r.ok else 'NOT FINISHED'} in {r.seconds}s, {r.steps} steps, {r.failed} failed.",
+             r.answer or r.why, "", "What was done:"] + [f"  {x}" for x in r.log[-25:]]
+    if not r.ok:
+        lines += ["", "The browser is still on that page. Carry on with web_page and web_do, or tell the "
+                      "person what is in the way. Do not press what was refused."]
     return _ok("\n".join(lines))
 
 
@@ -3242,7 +3308,7 @@ ALL_TOOLS = [list_windows, find_controls, read_labels, screenshot,
              sample_colors,
              trace_edges,
              click, type_text, press_key, focus_window, open_app,
-             web_open, web_page, web_do, web_learned,
+             web_open, web_task, web_page, web_do, web_learned,
              web_elements, web_click, web_fill, web_read, web_status,
              web_download, web_upload, web_tabs, web_session,
              list_credentials, use_credential, ask_user, notify_user,
@@ -3365,7 +3431,7 @@ _TOOL_BUDGET_DEFAULT = 90.0
 _TOOL_BUDGETS = {
     "ask_user": 4000.0, "wait_for_reply": 660.0, "record_job": 7200.0,
     "replay": 3600.0,
-    "do_steps": 1200.0, "web_do": 600.0, "mouse_path": 300.0,
+    "do_steps": 1200.0, "web_do": 600.0, "web_task": 2400.0, "mouse_path": 300.0,
     "read_labels": 300.0, "web_download": 240.0, "web_upload": 240.0,
     "web_open": 120.0, "web_session": 120.0, "web_tabs": 120.0,
 }
@@ -3547,7 +3613,13 @@ where it matters with a finer grid or higher detail. Resolution comes from
 the grid and the trace, not from drawing skill.
 
 HOW TO WORK ON THE WEB
-  web_open -> web_page -> web_do -> web_read
+  web_task, or web_open -> web_page -> web_do -> web_read
+
+web_task takes a whole job in words and does it: searching, filling in forms,
+several pages, and the answer at the end. Try it first for anything that is
+more than one or two clicks. Give it every value, the address when you know
+it, and where to stop. If it comes back NOT FINISHED, the browser is still on
+that page: go on by hand from there.
 
 web_page numbers everything you can act on. web_do performs SEVERAL steps in
 one call, by number. Use it for anything longer than a single click: the

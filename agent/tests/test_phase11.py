@@ -108,9 +108,9 @@ def main() -> int:
             {"do": "fill", "target": idx["Email"], "value": "ada@example.com",
              "label": "email"},
             {"do": "fill", "target": idx["City"], "value": "London", "label": "city"},
-            {"do": "select", "target": idx["Basic Pro"], "value": "Pro",
+            {"do": "select", "target": idx["plan"], "value": "Pro",
              "label": "plan"},
-            {"do": "check", "target": idx["terms"], "label": "terms"},
+            {"do": "check", "target": idx["Accept terms"], "label": "terms"},
             {"do": "click", "target": idx["Place order"], "label": "submit"},
         ])
         took = time.time() - t0

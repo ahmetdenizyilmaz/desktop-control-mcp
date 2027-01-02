@@ -492,6 +492,36 @@ def _endpoint_url(settings: dict) -> str:
     return ""
 
 
+def web_quick(settings: dict):
+    """The small model for a web task that was done before: it says which
+    values are different and looks at the end. Only where Haiku is sure to
+    exist; otherwise the planner does both."""
+    from core import ledger, tasklog
+    from core.drive import claude_planner
+    if settings.get("planning_engine") == "codex" or (settings.get("provider") or "anthropic") != "anthropic":
+        return None
+    return claude_planner(
+        "haiku", "low", env=_provider_env(settings),
+        on_cost=lambda s, usd: ledger.record("web", s, usd, "web task, again"),
+        cwd=str(paths.data("workspace", ".keep").parent),
+        on_log=lambda prompt, reply, s, usd: tasklog.model("claude haiku", "web task", prompt, reply, s, usd))
+
+
+def web_planner(settings: dict):
+    """Who writes the steps of a web task: Claude, or Codex when the person
+    plans with Codex. Sonnet at low effort finished the same real tasks as
+    dearer settings do, in a few seconds per page."""
+    from core import ledger, tasklog
+    from core.drive import claude_planner, codex_planner
+    spent = lambda s, usd: ledger.record("web", s, usd, "web task")      # noqa: E731
+    if settings.get("planning_engine") == "codex":
+        return codex_planner()
+    return claude_planner(
+        "sonnet", "low", env=_provider_env(settings), on_cost=spent,
+        cwd=str(paths.data("workspace", ".keep").parent),
+        on_log=lambda prompt, reply, s, usd: tasklog.model("claude sonnet", "web task", prompt, reply, s, usd))
+
+
 def _provider_env(settings: dict) -> dict:
     """Environment that points the CLI at whichever provider is configured.
 
@@ -1801,6 +1831,7 @@ class Agent:
             return
         tools_sdk.set_arbiter(self.arbiter)
         tools_sdk.set_task(task)
+        tools_sdk.set_web_planner(web_planner(self.settings), self.settings, web_quick(self.settings))
         browser.headless = bool(self.settings.get("browser_headless", True))
 
         self._say("system", f"Working on: {task}")

@@ -53,7 +53,10 @@ from core.machine_profile import load_profile            # noqa: E402
 
 SERVER_NAME = "agi-agent"
 
-_TOOLS = {t.name: t for t in tools_sdk.ALL_TOOLS}
+#: web_task brings its own planner, which only the app sets up. Here the
+#: model on the other side does the planning.
+_LISTED = [t for t in tools_sdk.ALL_TOOLS if t.name != "web_task"]
+_TOOLS = {t.name: t for t in _LISTED}
 
 #: Calls that only look. Everything else starts the arbiter first, because
 #: everything else can move the mouse or press a key on the user's machine.
@@ -186,7 +189,7 @@ async def _list_tools() -> list[T.Tool]:
                description="Stop the arbiter when the task is finished.",
                inputSchema={"type": "object", "properties": {}}),
     ]
-    for t in tools_sdk.ALL_TOOLS:
+    for t in _LISTED:
         tools.append(T.Tool(name=t.name, description=t.description,
                             inputSchema=_schema(t)))
     return tools

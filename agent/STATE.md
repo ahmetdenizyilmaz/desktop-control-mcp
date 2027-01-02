@@ -428,6 +428,34 @@ Two smaller things this surfaced:
 2. An unknown action reported "no element for 0", blaming the target for a
    misspelled verb. Verbs are now validated before anything is resolved.
 
+**Whole web tasks: `web_task`** (`core/drive.py`, `page_reader.py`,
+`page_actions.py`, `web_memory.py`). One call takes the whole job in words.
+Claude Sonnet writes the next steps, code does and checks each one, and the
+page goes back to Sonnet only when it has to.
+
+- **New tasks.** The next `claude` program is opened before it is needed, and
+  pages are not written to the prompt cache: a page is seen once, and writing
+  it cost more than it saved. Same 16 live tasks: 26.7 s / $0.099 before,
+  **16.9 s / $0.048** after.
+- **Tasks done before.** Steps that worked are kept in
+  `workspace/web_tasks.json`. The decider finds the earlier task, Haiku says
+  which values differ and looks at the end page, and the decider must agree;
+  otherwise Sonnet takes over. Same 20 requests: 16.1 s / $0.048 before,
+  **11.6 s / $0.007** after. `"remember_web_tasks": false` turns it off.
+  Passwords and card numbers are masked before anything is stored; other
+  values (names, addresses) are stored as plain text, on this PC only. The
+  words of earlier tasks on the same site do go to the decider's service.
+- **Final buttons.** The decider says what a button does (shows, sends,
+  removes, pays) and whether the person asked for it. Anything that pays
+  always asks the person. On 280 made-up cases, unwanted presses went from
+  204 to 14. Without a decider a list of words is used, which is weaker.
+
+Tried and not worth it: the decider filling in values, Haiku planning new
+tasks (9x cheaper, but slower and 6 of 7 done instead of 7), Haiku alone
+judging the end page (1 wrong page in 18 accepted).
+
+Sites that turn a hidden browser away are reported, not worked around.
+
 ### Packaging
 **Done.** `agent/build_exe.py` → `dist/DesktopAgent.exe`, 121 MB, one file.
 - **Still needs Claude Code installed and signed in.** The Agent SDK does not

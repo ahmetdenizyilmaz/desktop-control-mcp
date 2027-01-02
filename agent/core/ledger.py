@@ -15,6 +15,7 @@ spent, and read by the window:
     write     Claude writing a new script
     script    the script itself running
     rescue    Claude unsticking a step, screenshot and all
+    web       planning the steps of a web task (core/drive.py)
     agent     the full Claude agent (a takeover, or a task with no script)
     waiting   time spent waiting for YOU - shown, never counted as slow
 
@@ -29,9 +30,9 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-ORDER = ("decide", "details", "write", "script", "rescue", "agent", "waiting")
+ORDER = ("decide", "details", "write", "script", "rescue", "web", "agent", "waiting")
 LABEL = {"decide": "deciding", "details": "details", "write": "writing script",
-         "script": "script", "rescue": "Claude rescue", "agent": "Claude agent",
+         "script": "script", "rescue": "Claude rescue", "web": "web steps", "agent": "Claude agent",
          "waiting": "waiting for you"}
 
 
@@ -95,7 +96,7 @@ class Ledger:
             if k not in tot:
                 continue
             t = tot[k]
-            n = f" ×{t['calls']}" if t["calls"] > 1 and k in ("rescue",
+            n = f" ×{t['calls']}" if t["calls"] > 1 and k in ("rescue", "web",
                                                              "decide",
                                                              "details") else ""
             times.append(f"{LABEL[k]} {secs(t['seconds'])}{n}")

@@ -21,7 +21,9 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes
 import json
+import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -101,24 +103,47 @@ class Vault:
         self.path = Path(path)
 
     # -- storage ---------------------------------------------------------
-    def _read(self) -> dict:
-        if not self.path.exists():
-            return {"version": 1, "secrets": {}}
-        try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
-        except Exception:
-            return {"version": 1, "secrets": {}}
+    def _read(self, to_change: bool = False) -> dict:
+        """What is stored. A file that cannot be read is an empty vault for
+        whoever only looks, and an error for whoever would write it back:
+        saving one secret must never cost the others."""
+        for wait in (0.05, 0.15, 0.4, 0):
+            if not self.path.exists():
+                return {"version": 1, "secrets": {}}
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(data.get("secrets"), dict):
+                    return data
+            except (OSError, ValueError, AttributeError):
+                pass
+            time.sleep(wait)                             # another program may be at it
+        if to_change:
+            raise VaultError(f"{self.path.name} cannot be read, so nothing was changed in it")
+        return {"version": 1, "secrets": {}}
 
     def _write(self, data: dict) -> None:
+        """All or nothing: nobody ever finds half a file."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        part = self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.part")
+        try:
+            part.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            for wait in (0.02, 0.05, 0.1, 0.2, 0.4, None):
+                try:
+                    os.replace(part, self.path)
+                    return
+                except PermissionError:                  # Windows: somebody is reading it
+                    if wait is None:
+                        raise
+                    time.sleep(wait)
+        finally:
+            part.unlink(missing_ok=True)
 
     # -- api -------------------------------------------------------------
     def put(self, name: str, value: str, note: str = "") -> SecretInfo:
         """Store a secret. Overwrites silently — rotation is the normal case."""
         if not name:
             raise VaultError("a secret needs a name")
-        data = self._read()
+        data = self._read(to_change=True)
         # Entropy binds the ciphertext to this name, so a blob lifted from one
         # entry cannot be decrypted as another.
         blob = _protect(value, entropy=f"desktop-agent:{name}")
@@ -151,7 +176,7 @@ class Vault:
 
     def get(self, name: str) -> str:
         """Decrypt and record that it was used. For actually using it."""
-        data = self._read()
+        data = self._read(to_change=True)
         entry = data["secrets"].get(name)
         if entry is None:
             raise VaultError(f"no secret named {name!r}")
@@ -159,14 +184,17 @@ class Vault:
                            entropy=f"desktop-agent:{name}")
         entry["uses"] = entry.get("uses", 0) + 1
         entry["used_at"] = time.time()
-        self._write(data)
+        try:
+            self._write(data)
+        except OSError:
+            pass                                         # only the count of uses is lost
         return value
 
     def has(self, name: str) -> bool:
         return name in self._read()["secrets"]
 
     def delete(self, name: str) -> bool:
-        data = self._read()
+        data = self._read(to_change=True)
         if name in data["secrets"]:
             del data["secrets"][name]
             self._write(data)
